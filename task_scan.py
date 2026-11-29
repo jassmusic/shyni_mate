@@ -247,7 +247,8 @@ class Task:
                         if getattr(item, 'held', None) and not getattr(item, 'reset_done', None):
                             continue
                         # Shyni 연동 사용이 꺼져 있으면 shyni로만 보내지 않는다 (단, 리셋한 항목은 전송한다).
-                        # VFS 새로고침은 그 설정(scan_use_vfs_refresh)을 따로 따른다.
+                        # 보류될 항목은 아래에서 VFS 새로고침보다 먼저 확정하므로,
+                        # VFS 새로고침(scan_use_vfs_refresh)은 실제로 전송할 항목만 탄다.
                         hold_send = not P.ModelSetting.get_bool('scan_shyni_use') and not getattr(item, 'reset_done', None)
                         if not hold_send and running >= max_scan_count:
                             # 동시 스캔 수 제한 — 항목별 직렬 처리.
@@ -284,6 +285,16 @@ class Task:
                             item.filecheck_count = 1
                         if item.filecheck_time is None:
                             item.filecheck_time = datetime.now()
+                        if hold_send:
+                            # 연동이 꺼진 동안 쌓인 항목은 보류로 확정한다 — 나중에 켜도
+                            # 자동 처리되지 않고, 보류 해제를 해야 처리가 시작된다.
+                            # 보류될 항목은 VFS 새로고침도 하지 않는다 — 새로고침은
+                            # 실제로 전송할 항목만 한다 (2026-11-30 설계 수정: 기존에는
+                            # 새로고침을 먼저 해서 보류 항목마다 헛된 새로고침이 돌았다).
+                            if not getattr(item, 'held', None):
+                                item.held = True
+                                logger.info(f'[Scan] 보류 확정 (Shyni 연동 꺼짐): item={item.id} {item.target}')
+                            continue
                         if item.mode == 'ADD' and P.ModelSetting.get_bool('scan_use_vfs_refresh') and not item.vfs_done:
                             try:
                                 # VFS 비동기 사용(스캔 설정, 기본 켜짐) — 설정이
@@ -300,13 +311,6 @@ class Task:
                                     logger.info(f'[Scan] VFS 새로고침 완료: item={item.id} {item.target}')
                             except Exception as e:
                                 logger.error(f'vfs_refresh 실패: {item.target} {e}')
-                        if hold_send:
-                            # 연동이 꺼진 동안 쌓인 항목은 보류로 확정한다 — 나중에 켜도
-                            # 자동 처리되지 않고, 보류 해제를 해야 처리가 시작된다.
-                            if not getattr(item, 'held', None):
-                                item.held = True
-                                logger.info(f'[Scan] 보류 확정 (Shyni 연동 꺼짐): item={item.id} {item.target}')
-                            continue
                         if continuation:
                             logger.info(f'[Scan] probe 그룹 이어지는 ffprobe 데이터 — 게이트 예외 전송: item={item.id} '
                                         f'index={group.get("index")}/{group.get("parts")}')
