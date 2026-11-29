@@ -2690,7 +2690,8 @@ class TaskPeriodic:
         try:
             _kind, use_vfs = periodic_action_to_kind_use_vfs(item.action)
             real_stage = ('scan' if item.shyni_job_id
-                          else ('vfs' if use_vfs else 'scan'))
+                          else ('vfs' if (_kind == 'vfs' or use_vfs)
+                                else 'scan'))
             for cur in get_currents():
                 if str(cur.get('resume_item_id')) == str(item_id):
                     cur['stage'] = real_stage
@@ -2854,7 +2855,7 @@ class TaskPeriodic:
                 'job_name': job_name,
                 'section_key': str(key),
                 'section_title': item.section_title or '',
-                'stage': 'vfs' if use_vfs else 'scan',
+                'stage': 'vfs' if (vfs_only or use_vfs) else 'scan',
                 'mode': item.mode or '',
                 'job_started_at': (item.start_time.strftime('%Y-%m-%d %H:%M:%S')
                                    if item.start_time else ''),
@@ -2883,7 +2884,7 @@ class TaskPeriodic:
         vfs_duration = None
         scan_duration = None
         try:
-            if use_vfs:
+            if use_vfs or vfs_only:
                 # 현황 슬롯에서 VFS job id와 시작 시각을 읽는다 — 재시작
                 # 후에도 슬롯에 남아 있다 (대시보드 정리도 job id는 지우지 않는다).
                 try:
@@ -2902,12 +2903,23 @@ class TaskPeriodic:
                     if sync_pid_state(vfs_pid, remote) == 'running':
                         branch = 'sync_poll'
                         branch_msg = '동기 새로고침이 아직 진행 중이라 이어서 기다립니다.'
+                    elif vfs_only:
+                        # 동기 방식은 프로세스가 FF와 함께 죽으면 이어받을
+                        # 대상이 없다 — 새로고침만 하는 작업은 다시 거는
+                        # 대신 취소로 정리한다 (2026-11-30 사용자 지시).
+                        branch = 'cancel_settle'
+                        branch_msg = '동기 새로고침 프로세스가 없어 취소로 정리합니다.'
                     else:
                         branch_msg = '동기 새로고침 프로세스가 없어 처음부터 다시 새로고침합니다.'
                 elif jobid is not None and server is not None:
                     branch, branch_msg = _vfs_resume_decision(
                         TaskPeriodic._query_vfs_job(server, jobid))
                 logger.info(f'[주기적 스캔 복구] {title} VFS 판정: {branch} — {branch_msg}')
+                if branch == 'cancel_settle':
+                    item.finish('cancelled',
+                                '재시작으로 새로고침이 중단돼 취소로 정리했습니다.')
+                    _clear_resume_current(item_id)
+                    return
                 if branch == 'done':
                     # 확인한 시점에 완료된 걸로 기록하고 스캔으로 간다.
                     vfs_duration = ModuleStatus._slot_seconds(vfs_started, _now_text())
@@ -2982,6 +2994,13 @@ class TaskPeriodic:
                         vfs_pid, remote, t0, deadline,
                         claim_id=claim_id, title=title)
                     if vres['status'] == 'gone':
+                        if vfs_only:
+                            # 동기 프로세스가 사라지면 이어받을 대상이
+                            # 없다 — 새로고침만 하는 작업은 취소로 정리.
+                            item.finish('cancelled',
+                                        '재시작으로 새로고침이 중단돼 취소로 정리했습니다.')
+                            _clear_resume_current(item_id)
+                            return
                         # 기다리는 사이에 프로세스가 사라졌다 — 새로고침을
                         # 다시 걸어 그 결과로 판정한다.
                         vres = TaskPeriodic._do_vfs(sec, cur)
