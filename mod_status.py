@@ -273,6 +273,27 @@ class ModuleStatus(PluginModuleBase):
     def _set_state(cls, key, state):
         P.ModelSetting.set(cls._state_key(key), json.dumps(state, ensure_ascii=False))
 
+    @staticmethod
+    def _live_current(key):
+        """진행 상태 목록(periodic_current·trash_current)을 저장소에서
+        지금 값으로 읽는다. 값이 없으면 빈 목록, 읽거나 해석하지
+        못하면 None을 돌려준다 (호출부가 복사본으로 대신한다)."""
+        try:
+            raw = P.ModelSetting.get(key)
+        except Exception:
+            return None
+        if not raw:
+            return []
+        try:
+            cur = json.loads(raw)
+        except Exception:
+            return None
+        if isinstance(cur, dict):
+            cur = [cur]
+        if isinstance(cur, list):
+            return [c for c in cur if isinstance(c, dict)]
+        return None
+
     # ---------- shyni 섹션 ----------
     # 라이브러리 목록 캐시 — 목록은 자주 바뀌지 않으니 5분간 재사용해
     # 페이지가 열릴 때마다 shyni API를 기다리지 않게 한다. 캐시는
@@ -1744,8 +1765,16 @@ class ModuleStatus(PluginModuleBase):
                 self._fill_book_new(rows)
             except Exception:
                 pass
-            periodic_current = base['periodic_current']
-            trash_current = base.get('trash_current')
+            # 진행 상태(배지·취소 버튼)는 복사본이 아니라 그 자리에서
+            # 다시 읽는다 — 복사본이 낡으면 끝난 작업이 '진행 중'으로
+            # 남고 취소도 안 먹는 것처럼 보인다 (2026-11-30 실측).
+            # 읽기에 실패하면 복사본 값으로 답한다.
+            periodic_current = self._live_current('periodic_current')
+            if periodic_current is None:
+                periodic_current = base['periodic_current']
+            trash_current = self._live_current('trash_current')
+            if trash_current is None:
+                trash_current = base.get('trash_current')
             db_stats_on = False
             health = None
             db_loading = False
