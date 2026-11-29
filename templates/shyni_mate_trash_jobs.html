@@ -147,7 +147,7 @@ function fmtNum(n) {
 // 단계별 진행률 — '분석중 18/19 (94.7%)' 형태, 단계 수치가 없으면 단계명만
 function stageText(sp) {
   var label = STAGE_LABELS[sp.stage] || sp.stage;
-  if (sp.stage == 'indexing') return label;
+  if (sp.stage == 'indexing') return (sp.total && (sp.processed || 0) >= sp.total) ? '스캔 완료 · 인덱스 반영중' : label;
   if (sp.stage_total) {
     var pct = ((sp.stage_processed || 0) * 100 / sp.stage_total).toFixed(1);
     return label + ' ' + fmtNum(sp.stage_processed || 0) + '/' + fmtNum(sp.stage_total) + ' (' + pct + '%)';
@@ -162,7 +162,7 @@ function progressText(sp) {
     var pct = ((sp.processed || 0) * 100 / sp.total).toFixed(1);
     prog = ' · ' + fmtNum(sp.processed || 0) + '/' + fmtNum(sp.total) + ' (' + pct + '%)';
   }
-  if (sp.status == 'indexing') prog += ' · 인덱싱중';
+  if (sp.status == 'indexing') prog += (sp.total && (sp.processed || 0) >= sp.total) ? ' · 스캔 완료 · 인덱스 반영중' : ' · 인덱싱중';
   else if (sp.stage) prog += ' · ' + stageText(sp);
   return prog;
 }
