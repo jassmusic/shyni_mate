@@ -33,20 +33,24 @@ TRASH_CANCEL_KEY = 'trash_cancel'
 TRASH_MAX_WAIT_KEY = 'trash_max_wait_min'
 # 대기 확인 간격(초) — 앞선 작업이 끝났는지 확인하는 주기.
 WAIT_POLL_SEC = 10
-# 기본 작업 대기 시간(분) — 설정이 없거나 읽지 못하면 이 값을 쓴다.
+# 기본 작업 시작 대기 시간(분) — 설정이 없거나 읽지 못하면 이 값을 쓴다.
 DEFAULT_MAX_WAIT_MIN = 360
-# VFS 새로고침 제한 시간 설정 키(분) — 폴더 새로고침이 끝나기를
-# 이 시간까지 기다린다. 설정이 없거나 0 이하면 기본값을 쓴다.
+# 새로고침 진행 확인 시간 설정 키(분) — 폴더 새로고침이 끝나기를
+# 기다린다. 이 시간은 새로고침 상태를 확인할 수 없는 상황이 계속될 때
+# 실패로 정리하는 기준이다. 설정이 없거나 음수면 기본값을 쓰고,
+# 0이면 임의로 끝내지 않는다(확인 불가여도 계속 기다린다).
 TRASH_VFS_TIMEOUT_KEY = 'trash_vfs_timeout_min'
-DEFAULT_VFS_TIMEOUT_MIN = 360
+DEFAULT_VFS_TIMEOUT_MIN = 30
 # VFS 비동기 사용 설정 키 — 켜면(기본값) 새로고침 작업을 걸어 두고
 # 확인하면서 기다리고, 끄면 동기 방식으로 진행한다.
 TRASH_VFS_ASYNC_KEY = 'trash_vfs_use_async'
-# 스캔·비우기 대기 기한 설정 키(분) — shyni job이 끝나기를 이 시간까지
+# 스캔·비우기 진행 확인 시간 설정 키(분) — shyni job이 끝나기를
 # 기다린다. 기한이 됐을 때 shyni에서 job이 아직 진행 중이면 이 시간만큼
-# 기한을 연장하며 계속 기다린다. 설정이 없거나 0 이하면 기본값을 쓴다.
+# 기한을 연장하며 계속 기다린다. 이 시간은 작업 상태를 확인할 수 없는
+# 상황이 계속될 때 실패로 정리하는 기준이다. 설정이 없거나 음수면
+# 기본값을 쓰고, 0이면 임의로 끝내지 않는다(확인 불가여도 계속 기다린다).
 TRASH_SCAN_TIMEOUT_KEY = 'trash_scan_timeout_min'
-DEFAULT_SCAN_TIMEOUT_MIN = 360
+DEFAULT_SCAN_TIMEOUT_MIN = 30
 # 가장 최근 시작 실패 — 작업 관리 배너가 읽는다 (주기적 스캔과 같은 구조).
 TRASH_START_ERROR_KEY = 'trash_last_start_error'
 # 시작 실패 기록 보관 기한(초) — 이보다 오래된 오류는 배너에 띄우지 않는다.
@@ -299,7 +303,7 @@ def update_trash_current_job_idx(claim_id, new_idx):
 
 
 def _max_wait_min():
-    """작업 대기 시간(분) — 설정값, 없거나 숫자가 아니면 기본 360분.
+    """작업 시작 대기 시간(분) — 설정값, 없거나 숫자가 아니면 기본 360분.
     음수는 기본값으로 취급한다. 0이면 기다리지 않는다."""
     try:
         val = P.ModelSetting.get_int(TRASH_MAX_WAIT_KEY)
@@ -311,27 +315,53 @@ def _max_wait_min():
 
 
 def _vfs_timeout_sec():
-    """VFS 새로고침 제한 시간(초) — 설정값(분)을 초로 바꾼다.
-    없거나 숫자가 아니거나 0 이하면 기본 360분으로 동작한다."""
+    """새로고침 진행 확인 시간(초) — 설정값(분)을 초로 바꾼다.
+    없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
+    0이면 제한 없음(None)을 돌려준다."""
     try:
         val = P.ModelSetting.get_int(TRASH_VFS_TIMEOUT_KEY)
     except Exception:
         val = None
-    if val is None or val <= 0:
+    if val is None or val < 0:
         return DEFAULT_VFS_TIMEOUT_MIN * 60
+    if val == 0:
+        return None
     return val * 60
 
 
+def _vfs_chunk_sec():
+    """VFS 확인·연장 주기(초) — 제한 없음(None)이면 기본 30분을 쓴다.
+    진행 중인 새로고침은 연장하며 계속 기다리므로, 이 값은 기한을
+    연장하는 간격으로만 쓰인다. 새로고침 상태를 확인할 수 없을 때
+    실패로 확정하는 기준은 _vfs_timeout_sec()이며, 그 값이 None
+    (설정 0)이면 확인 불가여도 실패로 확정하지 않는다."""
+    t = _vfs_timeout_sec()
+    return DEFAULT_VFS_TIMEOUT_MIN * 60 if t is None else t
+
+
 def _scan_timeout_sec():
-    """스캔·비우기 대기 기한(초) — 설정값(분)을 초로 바꾼다.
-    없거나 숫자가 아니거나 0 이하면 기본 360분으로 동작한다."""
+    """스캔·비우기 진행 확인 시간(초) — 설정값(분)을 초로 바꾼다.
+    없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
+    0이면 제한 없음(None)을 돌려준다."""
     try:
         val = P.ModelSetting.get_int(TRASH_SCAN_TIMEOUT_KEY)
     except Exception:
         val = None
-    if val is None or val <= 0:
+    if val is None or val < 0:
         return DEFAULT_SCAN_TIMEOUT_MIN * 60
+    if val == 0:
+        return None
     return val * 60
+
+
+def _scan_chunk_sec():
+    """스캔·비우기 확인·연장 주기(초) — 제한 없음(None)이면 기본 30분을
+    쓴다. 진행 중인 작업은 연장하며 계속 기다리므로, 이 값은 기한을
+    연장하는 간격으로만 쓰인다. 작업 상태를 확인할 수 없을 때 실패로
+    확정하는 기준은 _scan_timeout_sec()이며, 그 값이 None(설정 0)이면
+    확인 불가여도 실패로 확정하지 않는다."""
+    t = _scan_timeout_sec()
+    return DEFAULT_SCAN_TIMEOUT_MIN * 60 if t is None else t
 
 
 def _fmt_wait(sec):
@@ -531,7 +561,7 @@ def _wait_for_turn(idx, name, mode, job_started, section_label='전체',
     돌려준다. 바로 시작하면 (None, 0, claim_id), 기다렸다 시작하면
     (행 id, 기다린 초, claim_id), 기다리다 시간 초과하면
     (None, None, None) — 이 때는 실패 행을 남긴다.
-    작업 대기 시간이 0이면 기다리지 않고 바로 건너뜀으로 끝낸다.
+    작업 시작 대기 시간이 0이면 기다리지 않고 바로 건너뜀으로 끝낸다.
     '지금 실행'(수동)은 기다리지 않고 자리가 없으면 바로 건너뜀으로
     끝낸다. 자리가 없어 시작하지 못한 것은 실패가 아니라 건너뜀이다.
     규칙 1(같은 라이브러리가 실행 중)에 걸린 경우도 기다리지 않고
@@ -628,7 +658,7 @@ def _wait_for_turn(idx, name, mode, job_started, section_label='전체',
                     f'앞선 작업이 끝나기를 기다리다 시간 초과됐습니다. (작업 대기 {_fmt_wait(max_min * 60)})')
     _remove_trash_current(claim_id)
     _clear_trash_cancel(claim_id)
-    logger.warning(f'[휴지통 스캔] {name}: 작업 대기 시간 초과로 시작하지 않습니다.')
+    logger.warning(f'[휴지통 스캔] {name}: 작업 시작 대기 시간 초과로 시작하지 않습니다.')
     return (None, None, None)
 
 
@@ -772,24 +802,29 @@ def _wait_vfs(server, jobid, timeout=None, claim_id=None):
     """rclone VFS 새로고침 job 완료를 기다린다 (CLI 조회).
     {'result': done|failed|cancelled|not_found, 'seen': 진행 중인 것을
      본 적이 있는지, 'duration': 초}를 돌려준다.
-    기한은 설정(휴지통 VFS 새로고침 제한 시간, 기본 360분)에서 읽는다.
+    기한은 설정(휴지통 새로고침 진행 확인 시간, 기본 30분)에서 읽는다.
     timeout을 직접 주면 그 값(초)을 쓴다. 폴링 중 일시적 오류는 원인을
     로그에 남기고 계속 기다린다 (0.9.9h). 기한이 됐을 때 아직 진행 중이면
-    기한을 연장하고, 기한 안에 한 번도 확인이 안 됐을 때만 실패로 확정한다.
+    기한을 연장하고, 확인 불가 상태가 설정 시간만큼 계속됐을 때만 실패로
+    확정한다. 설정이 0이면 확인 불가여도 실패로 확정하지 않는다.
     작업 기록이 사라지면(not_found) 즉시 돌려주되, 본 적이 있는지는
     'seen'으로 함께 알린다 — 호출자가 동기 새로고침으로 마무리할지
     정한다 (0.9.9l).
     claim_id — 취소 요청을 이 작업 것으로만 확인하기 위한 식별자다."""
     if timeout is None:
-        timeout = _vfs_timeout_sec()
+        allow = _vfs_timeout_sec()
+        timeout = _vfs_chunk_sec()
+    else:
+        allow = timeout
     t0 = time.time()
     deadline = time.time() + timeout
     last_ok = None
     while True:
         if time.time() >= deadline:
             # 기한 도달 — job을 한 번 더 조회한다. 끝났으면 그 결과를
-            # 쓰고, 아직 돌고 있으면 기한을 연장한다. 확인이 안 되면
-            # 기한 내내 확인이 안 됐을 때만 실패로 확정한다 (0.9.9h).
+            # 쓰고, 아직 돌고 있으면 기한을 연장한다. 확인 불가 상태가
+            # 설정 시간만큼 계속됐을 때만 실패로 확정하고, 설정이 0이면
+            # 확정하지 않는다 (0.9.9h).
             job = _query_rc_job(server, jobid)
             if isinstance(job, dict):
                 last_ok = time.time()
@@ -804,7 +839,8 @@ def _wait_vfs(server, jobid, timeout=None, claim_id=None):
             if job == 'not_found':
                 return {'result': 'not_found', 'seen': last_ok is not None,
                         'duration': int(time.time() - t0)}
-            if last_ok is None or time.time() - last_ok >= timeout:
+            if allow is not None and (
+                    last_ok is None or time.time() - last_ok >= allow):
                 return {'result': 'failed', 'seen': last_ok is not None,
                         'duration': int(time.time() - t0)}
             deadline = time.time() + VFS_POLL_SEC * 6
@@ -829,11 +865,11 @@ def _wait_vfs(server, jobid, timeout=None, claim_id=None):
 def _wait_vfs_sync(proc, timeout=None, claim_id=None):
     """동기 VFS 새로고침 프로세스가 끝날 때까지 기다린다.
     {'result': done|failed|cancelled, 'duration': 초}를 돌려준다.
-    기한은 설정(휴지통 VFS 새로고침 제한 시간, 기본 360분)에서 읽는다.
+    기한은 설정(휴지통 새로고침 진행 확인 시간, 기본 30분)에서 읽는다.
     기한이 됐을 때 아직 진행 중이면 기한을 연장한다 (비동기와 같은 기준).
     취소 요청이 오면 프로세스를 멈추고 취소로 끝낸다."""
     if timeout is None:
-        timeout = _vfs_timeout_sec()
+        timeout = _vfs_chunk_sec()
     t0 = time.time()
     deadline = time.time() + timeout
     while True:
@@ -858,11 +894,12 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
     {'result': done|failed|cancelled|not_found, 'job': job 응답 또는 None,
      'duration': 초, 'cancel_message': 취소 시 이력 문구(있을 때만)}를
     돌려준다. timeout — None이면 설정 trash_scan_timeout_min에서 읽는다
-    (기본 360분). 기한이 됐을 때 shyni에서 job이 아직 진행 중이면 기한을
+    (기본 30분). 기한이 됐을 때 shyni에서 job이 아직 진행 중이면 기한을
     연장하며 계속 기다린다. job 조회에서 404를 받으면 즉시 실패로 끝낸다
     (W3). 폴링 중 일시적 오류는 원인을 로그에 남기고 계속 기다린다 —
-    확인 실패만으로는 실패로 확정하지 않는다 (0.9.9h). 기한 안에 한 번도
-    확인이 안 됐을 때만 실패로 확정한다.
+    확인 실패만으로는 실패로 확정하지 않는다 (0.9.9h). 확인 불가 상태가
+    설정 시간만큼 계속됐을 때만 실패로 확정하고, 설정이 0이면 확인
+    불가여도 실패로 확정하지 않는다.
     section_key가 있으면 60초마다 스캔 진행률을 현황에 기록한다 (스캔
     job만 — 비우기 job은 section_key를 넘기지 않는다). 스캔 job은 취소
     요청이 오면 shyni 스캔도 함께 취소하고 확인한다 (Step5-1). 비우기
@@ -871,7 +908,10 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
     claim_id — 취소 요청을 이 작업 것으로만 확인하기 위한 식별자다."""
     t0 = time.time()
     if timeout is None:
-        timeout = _scan_timeout_sec()
+        allow = _scan_timeout_sec()
+        timeout = _scan_chunk_sec()
+    else:
+        allow = timeout
     deadline = time.time() + timeout
     last_ok = None
     poll_count = 0
@@ -904,10 +944,11 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
             if job == 'not_found':
                 return {'result': 'not_found', 'job': None,
                         'duration': int(time.time() - t0)}
-            # 조회 실패 — 기한 안에 한 번이라도 확인이 됐으면 잠깐
-            # 뒤에 다시 확인한다. 기한 내내 확인이 안 됐으면 그때
-            # 실패로 확정한다 (0.9.9h).
-            if last_ok is None or time.time() - last_ok >= timeout:
+            # 조회 실패 — 한 번이라도 확인이 됐으면 잠깐 뒤에 다시
+            # 확인한다. 확인 불가 상태가 설정 시간만큼 계속됐을 때만
+            # 실패로 확정하고, 설정이 0이면 확정하지 않는다 (0.9.9h).
+            if allow is not None and (
+                    last_ok is None or time.time() - last_ok >= allow):
                 return {'result': 'failed', 'job': None,
                         'duration': int(time.time() - t0)}
             deadline = time.time() + poll_sec * 3
@@ -973,7 +1014,7 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
 def _wait_scan(url, token, job_id, timeout=None, section_key=None,
                claim_id=None):
     """shyni 스캔 job 완료를 기다린다 — _wait_job과 같은 결과를 돌려준다.
-    timeout — None이면 설정 trash_scan_timeout_min에서 읽는다(기본 360분)."""
+    timeout — None이면 설정 trash_scan_timeout_min에서 읽는다(기본 30분)."""
     return _wait_job(url, token, job_id, timeout=timeout, poll_sec=SCAN_POLL_SEC,
                      section_key=section_key, claim_id=claim_id)
 

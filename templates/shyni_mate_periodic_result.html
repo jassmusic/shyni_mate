@@ -145,31 +145,33 @@ function updateElapsedTimers() {
 }
 
 // 스캔 단계 영문 → 한글 표시 — 대시보드와 같은 표기
-var STAGE_LABELS = {refresh: '새로고침중', collect: '수집중', register: '등록중', analyze: '분석중', metadata: '메타 새로고침중', views: '목록 갱신중', done: '완료', cancelled: '취소됨', idle: '대기중'};
+var STAGE_LABELS = {refresh: '새로고침중', collect: '수집중', register: '등록중', analyze: '분석중', metadata: '메타 새로고침중', views: '목록 갱신중', done: '완료', cancelled: '취소됨', idle: '대기중', indexing: '인덱싱중'};
 
 function fmtNum(n) {
   if (n === null || n === undefined) return '-';
   return Number(n).toLocaleString();
 }
 
-// 단계별 진행률 — '분석중 18/19 (95%)' 형태, 단계 수치가 없으면 단계명만
+// 단계별 진행률 — '분석중 18/19 (94.7%)' 형태, 단계 수치가 없으면 단계명만
 function stageText(sp) {
   var label = STAGE_LABELS[sp.stage] || sp.stage;
+  if (sp.stage == 'indexing') return label;
   if (sp.stage_total) {
-    var pct = Math.round((sp.stage_processed || 0) * 100 / sp.stage_total);
+    var pct = ((sp.stage_processed || 0) * 100 / sp.stage_total).toFixed(1);
     return label + ' ' + fmtNum(sp.stage_processed || 0) + '/' + fmtNum(sp.stage_total) + ' (' + pct + '%)';
   }
   return label;
 }
 
-// 진행률 전체 — ' · 16,558/16,626 (100%) · 분석중 132/200 (66%)' 형태
+// 진행률 전체 — ' · 16,558/16,626 (99.6%) · 분석중 132/200 (66.0%)' 형태
 function progressText(sp) {
   var prog = '';
   if (sp.total) {
-    var pct = Math.round((sp.processed || 0) * 100 / sp.total);
+    var pct = ((sp.processed || 0) * 100 / sp.total).toFixed(1);
     prog = ' · ' + fmtNum(sp.processed || 0) + '/' + fmtNum(sp.total) + ' (' + pct + '%)';
   }
-  if (sp.stage) prog += ' · ' + stageText(sp);
+  if (sp.status == 'indexing') prog += ' · 인덱싱중';
+  else if (sp.stage) prog += ' · ' + stageText(sp);
   return prog;
 }
 

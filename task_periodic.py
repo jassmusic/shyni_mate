@@ -23,21 +23,26 @@ JOBS_KEY = 'periodic_jobs'
 MAX_WAIT_KEY = 'periodic_max_wait_min'
 # 대기 확인 간격(초) — 앞선 작업이 끝났는지 확인하는 주기.
 WAIT_POLL_SEC = 10
-# 기본 작업 대기 시간(분) — 설정이 없거나 읽지 못하면 이 값을 쓴다.
+# 기본 작업 시작 대기 시간(분) — 설정이 없거나 읽지 못하면 이 값을 쓴다.
 DEFAULT_MAX_WAIT_MIN = 360
-# VFS 새로고침 제한 시간 설정 키(분) — 라이브러리 새로고침이 끝나기를
-# 이 시간까지 기다린다. 설정이 없거나 0 이하면 기본값을 쓴다.
+# 새로고침 진행 확인 시간 설정 키(분) — 라이브러리 새로고침이 끝나기를
+# 기다린다. 진행 중이면 이 시간만큼 연장하며 계속 기다린다. 이 시간은
+# 새로고침 상태를 확인할 수 없는 상황이 계속될 때 실패로 정리하는
+# 기준이다. 설정이 없거나 음수면 기본값을 쓰고, 0이면 임의로 끝내지
+# 않는다(확인 불가여도 계속 기다린다).
 VFS_TIMEOUT_KEY = 'periodic_vfs_timeout_min'
-DEFAULT_VFS_TIMEOUT_MIN = 360
+DEFAULT_VFS_TIMEOUT_MIN = 30
 # VFS 비동기 사용 설정 키 — 켜면(기본값) 새로고침 작업을 걸어 두고
 # 확인하면서 기다리고, 끄면 새로고침이 끝날 때까지 기다리는 동기
 # 방식으로 진행한다.
 VFS_ASYNC_KEY = 'periodic_vfs_use_async'
-# 스캔 대기 기한 설정 키(분) — 스캔이 끝나기를 이 시간까지 기다린다.
+# 스캔 진행 확인 시간 설정 키(분) — 스캔이 끝나기를 기다린다.
 # 기한이 됐을 때 shyni에서 스캔이 아직 진행 중이면 이 시간만큼 기한을
-# 연장하며 계속 기다린다. 설정이 없거나 0 이하면 기본값을 쓴다.
+# 연장하며 계속 기다린다. 이 시간은 스캔 상태를 확인할 수 없는 상황이
+# 계속될 때 실패로 정리하는 기준이다. 설정이 없거나 음수면 기본값을
+# 쓰고, 0이면 임의로 끝내지 않는다(확인 불가여도 계속 기다린다).
 SCAN_TIMEOUT_KEY = 'periodic_scan_timeout_min'
-DEFAULT_SCAN_TIMEOUT_MIN = 360
+DEFAULT_SCAN_TIMEOUT_MIN = 30
 # 기동 식별자 — FF 메인 프로세스의 기동 시각(epoch). 웹·워커 두
 # 프로세스가 플러그인을 따로 로드하는 틈에 방금 시작한 실행을 중단된
 # 작업으로 오인해 복구 항목을 만들면, 새 실행이 게이트에서 자기 복구
@@ -64,6 +69,13 @@ _PLUGIN_LOAD_TIME = time.time()
 START_ERROR_KEY = 'periodic_last_start_error'
 # 시작 실패 기록 보관 기한(초) — 이보다 오래된 오류는 배너에 띄우지 않는다.
 START_ERROR_MAX_AGE_SEC = 3600
+
+# 대시보드(현황) 단건 실행 — 작업 정의가 없는 실행이라 이름은
+# '대시보드'로 남기고, 진행 상태의 job_idx는 이 값으로 남긴다.
+# 주기적 스캔 작업 저장 때의 방어 검사는 이 번호를 보면 건너뛴다
+# (지킬 작업 정의가 없다). mod_status의 _DASHBOARD_JOB_NAME과 같은 값.
+DASHBOARD_JOB_NAME = '대시보드'
+DASHBOARD_JOB_IDX = -1
 
 STAGE_LABEL = {'vfs': 'VFS 새로고침', 'scan': '스캔'}
 
@@ -813,7 +825,7 @@ def cleanup_pending_on_load():
 
 
 def _max_wait_min():
-    """작업 대기 시간(분) — 설정값, 없거나 숫자가 아니면 기본 360분.
+    """작업 시작 대기 시간(분) — 설정값, 없거나 숫자가 아니면 기본 360분.
     음수는 기본값으로 취급한다. 0이면 기다리지 않는다."""
     try:
         val = P.ModelSetting.get_int(MAX_WAIT_KEY)
@@ -825,15 +837,28 @@ def _max_wait_min():
 
 
 def _vfs_timeout_sec():
-    """VFS 새로고침 제한 시간(초) — 설정값(분)을 초로 바꾼다.
-    없거나 숫자가 아니거나 0 이하면 기본 360분으로 동작한다."""
+    """새로고침 진행 확인 시간(초) — 설정값(분)을 초로 바꾼다.
+    없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
+    0이면 제한 없음(None)을 돌려준다."""
     try:
         val = P.ModelSetting.get_int(VFS_TIMEOUT_KEY)
     except Exception:
         val = None
-    if val is None or val <= 0:
+    if val is None or val < 0:
         return DEFAULT_VFS_TIMEOUT_MIN * 60
+    if val == 0:
+        return None
     return val * 60
+
+
+def _vfs_chunk_sec():
+    """VFS 확인·연장 주기(초) — 제한 없음(None)이면 기본 30분을 쓴다.
+    진행 중인 새로고침은 연장하며 계속 기다리므로, 이 값은 기한을
+    연장하는 간격으로만 쓰인다. 새로고침 상태를 확인할 수 없을 때
+    실패로 확정하는 기준은 _vfs_timeout_sec()이며, 그 값이 None
+    (설정 0)이면 확인 불가여도 실패로 확정하지 않는다."""
+    t = _vfs_timeout_sec()
+    return DEFAULT_VFS_TIMEOUT_MIN * 60 if t is None else t
 
 
 def _vfs_use_async():
@@ -848,15 +873,28 @@ def _vfs_use_async():
 
 
 def _scan_timeout_sec():
-    """스캔 대기 기한(초) — 설정값(분)을 초로 바꾼다.
-    없거나 숫자가 아니거나 0 이하면 기본 360분으로 동작한다."""
+    """스캔 진행 확인 시간(초) — 설정값(분)을 초로 바꾼다.
+    없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
+    0이면 제한 없음(None)을 돌려준다."""
     try:
         val = P.ModelSetting.get_int(SCAN_TIMEOUT_KEY)
     except Exception:
         val = None
-    if val is None or val <= 0:
+    if val is None or val < 0:
         return DEFAULT_SCAN_TIMEOUT_MIN * 60
+    if val == 0:
+        return None
     return val * 60
+
+
+def _scan_chunk_sec():
+    """스캔 확인·연장 주기(초) — 제한 없음(None)이면 기본 30분을 쓴다.
+    진행 중인 스캔은 연장하며 계속 기다리므로, 이 값은 기한을
+    연장하는 간격으로만 쓰인다. 스캔 상태를 확인할 수 없을 때
+    실패로 확정하는 기준은 _scan_timeout_sec()이며, 그 값이 None
+    (설정 0)이면 확인 불가여도 실패로 확정하지 않는다."""
+    t = _scan_timeout_sec()
+    return DEFAULT_SCAN_TIMEOUT_MIN * 60 if t is None else t
 
 
 def _fmt_wait(sec):
@@ -1039,6 +1077,11 @@ def _finish_job_row(row_id, status, message):
         item = (F.db.session.query(ModelPeriodicItem)
                 .filter(ModelPeriodicItem.id == row_id).first())
         if item is not None:
+            # 섹션 행으로 이어진(합쳐진) 행은 섹션 실행이 이미 끝냈으면
+            # 작업 단위 마감이 덮어쓰지 않는다. 아직 실행 중이면
+            # (실행 중 오류 등) 여기서 끝낸다.
+            if item.section_key and item.status not in ('running', 'waiting'):
+                return
             item.finish(status, message)
     except Exception as e:
         logger.warning(f'[주기적 스캔] 대기 행 정리 실패: {e}')
@@ -1051,7 +1094,7 @@ def _wait_for_turn(idx, name, mode, job_started, section_label='전체',
     돌려준다. 바로 시작하면 (None, 0, claim_id), 기다렸다 시작하면
     (행 id, 기다린 초, claim_id), 기다리다 시간 초과하면
     (None, None, None) — 이 때는 실패 행을 남긴다.
-    작업 대기 시간이 0이면 기다리지 않고 바로 건너뜀으로 끝낸다.
+    작업 시작 대기 시간이 0이면 기다리지 않고 바로 건너뜀으로 끝낸다.
     '지금 실행'(수동)은 기다리지 않고 자리가 없으면 바로 건너뜀으로
     끝낸다. 자리가 없어 시작하지 못한 것은 실패가 아니라 건너뜀이다.
     규칙 1(같은 라이브러리가 실행 중)에 걸린 경우도 기다리지 않고
@@ -1146,7 +1189,7 @@ def _wait_for_turn(idx, name, mode, job_started, section_label='전체',
                     f'앞선 작업이 끝나기를 기다리다 시간 초과됐습니다. (작업 대기 {_fmt_wait(max_min * 60)})')
     _remove_current(claim_id)
     _clear_cancel(claim_id)
-    logger.warning(f'[주기적 스캔] {name}: 작업 대기 시간 초과로 시작하지 않습니다.')
+    logger.warning(f'[주기적 스캔] {name}: 작업 시작 대기 시간 초과로 시작하지 않습니다.')
     return (None, None, None)
 
 
@@ -1642,7 +1685,8 @@ class TaskPeriodic:
                 if sec is None:
                     continue
                 if TaskPeriodic._run_section(job, idx, sec, mode, job_started,
-                                             job_row_id, claim_id):
+                                             job_row_id, claim_id,
+                                             reuse_row=(len(_valid_keys) == 1)):
                     any_scan_done = True
                 if _cancel_requested(claim_id):
                     break
@@ -1674,6 +1718,98 @@ class TaskPeriodic:
             except Exception as e:
                 logger.warning(f'[주기적 스캔] 통계 재계산 요청 실패: {e}')
         logger.info(f"주기적 스캔 종료: {job.get('name')}")
+
+    @F.celery.task
+    def start_dashboard(section_key, action):
+        with F.app.app_context():
+            try:
+                TaskPeriodic._run_dashboard(section_key, action)
+            except Exception as e:
+                # _run_dashboard가 차지한 뒤의 오류는 안에서 자기 것만
+                # 정리한다. 여기까지 올라오는 건 차지하기 전의 오류라
+                # 진행 상태를 건드리지 않는다 (start와 같은 기준).
+                logger.error(f'대시보드 실행 실패: {e}')
+                logger.error(traceback.format_exc())
+                fail_start(DASHBOARD_JOB_NAME, 'manual',
+                           f'실행 중 오류가 발생했습니다: {e}',
+                           action=action)
+
+    @staticmethod
+    def _run_dashboard(section_key, action):
+        """대시보드(현황) 단건 실행 — 주기적 스캔과 같은 처리 경로.
+
+        대시보드 버튼은 접수만 하고, 실제 처리(VFS 대기 → 스캔 전송·
+        폴링 → 결과 적용 → 이력 마감)는 여기서 주기적 스캔의 작업
+        실행(_wait_for_turn → _run_section)을 그대로 탄다. 게이트
+        (규칙 1·2·3)·취소(claim)·재시작 복구가 주기적 스캔과 같아진다.
+        작업 정의가 없는 실행이라 이름은 '대시보드', job_idx는
+        DASHBOARD_JOB_IDX로 남긴다. mode는 'manual' — 자리가 없으면
+        기다리지 않고 건너뜀으로 끝난다 (주기적 수동 실행과 동일).
+        작업 단위라 _same_job_busy 검사는 하지 않는다 — 다른
+        라이브러리의 대시보드 실행은 함께 돌 수 있고, 같은
+        라이브러리는 규칙 1이 막는다."""
+        job_name = DASHBOARD_JOB_NAME
+        mode = 'manual'
+        kind, use_vfs = periodic_action_to_kind_use_vfs(action)
+        sections, err = ModuleStatus._sections()
+        if err:
+            logger.error(f'대시보드 실행: 섹션 조회 실패 — {err}')
+            fail_start(job_name, mode, err, action=action)
+            return
+        sec_map = {str(s['key']): s for s in (sections or [])}
+        sec = sec_map.get(str(section_key))
+        if sec is None:
+            fail_start(job_name, mode,
+                       '선택한 라이브러리를 shyni에서 찾지 못했습니다. '
+                       '라이브러리가 삭제됐거나 이름이 바뀌었는지 확인해 주세요.',
+                       action=action)
+            return
+        title = sec.get('title') or str(section_key)
+        job = {'name': job_name, 'kind': kind, 'use_vfs': use_vfs,
+               'sections': [str(section_key)]}
+        _clear_start_error()
+        job_started = _now_text()
+        logger.info(f'대시보드 실행 시작: {title} ({action})')
+        job_row_id, waited, claim_id = _wait_for_turn(
+            DASHBOARD_JOB_IDX, job_name, mode, job_started, title, action,
+            first_key=sec['key'])
+        if waited is None:
+            return
+        any_scan_done = False
+        try:
+            if TaskPeriodic._run_section(job, DASHBOARD_JOB_IDX, sec, mode,
+                                         job_started, job_row_id, claim_id,
+                                         reuse_row=True):
+                any_scan_done = True
+        except Exception as e:
+            # 차지한 뒤의 오류는 여기서 자기 것만 정리한다 (_run과 동일).
+            logger.error(f'대시보드 실행 실패: {e}')
+            logger.error(traceback.format_exc())
+            _remove_current(claim_id)
+            _clear_cancel(claim_id)
+            if job_row_id is not None:
+                _finish_job_row(job_row_id, 'failed',
+                                f'실행 중 오류가 발생했습니다: {e}')
+            else:
+                fail_start(job_name, mode,
+                           f'실행 중 오류가 발생했습니다: {e}',
+                           action=action)
+            return
+        if job_row_id is not None:
+            if _cancel_requested(claim_id):
+                _finish_job_row(job_row_id, 'cancelled', '취소 요청으로 중단했습니다.')
+            else:
+                _finish_job_row(job_row_id, 'done', '완료됐습니다.')
+        _remove_current(claim_id)
+        _clear_cancel(claim_id)
+        if any_scan_done:
+            # 스캔으로 통계가 바뀌었을 수 있어 현황 통계 재계산을 요청한다
+            try:
+                from .task_status import request_stats
+                request_stats()
+            except Exception as e:
+                logger.warning(f'[대시보드 실행] 통계 재계산 요청 실패: {e}')
+        logger.info(f'대시보드 실행 종료: {title}')
 
     @staticmethod
     def _section_skip_reason(key):
@@ -1729,18 +1865,41 @@ class TaskPeriodic:
 
     @staticmethod
     def _run_section(job, idx, sec, mode, job_started, job_row_id=None,
-                     claim_id=None):
+                     claim_id=None, reuse_row=False):
         key = sec['key']
         job_name = job.get('name') or ''
         title = sec.get('title') or ''
         action = periodic_kind_use_vfs_to_action(job.get('kind'), job.get('use_vfs'))
+
+        def _take_item():
+            """대기 행을 섹션 행으로 이어 쓴다 — 대상이 1개짜리 실행에서
+            대기 행과 실행 행이 따로 생겨 이력이 2개로 보이는 것을 막는다.
+            시작 시각은 실행 시작점으로 되돌리고, 기다린 시간은
+            wait_seconds에 그대로 남아 소요 표시에 함께 나온다.
+            이어 쓸 행이 없으면 None (호출 쪽이 새 행을 만든다)."""
+            if not reuse_row or job_row_id is None:
+                return None
+            try:
+                row = (F.db.session.query(ModelPeriodicItem)
+                       .filter(ModelPeriodicItem.id == job_row_id).first())
+            except Exception:
+                return None
+            if row is None or row.section_key:
+                return None
+            row.section_key = str(key)
+            row.section_title = title
+            row.start_time = datetime.now()
+            return row
+
         skip_reason = TaskPeriodic._section_skip_reason(key)
         if skip_reason is not None:
-            item = ModelPeriodicItem(job_name, key, title, mode, action)
+            item = _take_item() or ModelPeriodicItem(job_name, key, title, mode, action)
             item.finish('skipped', skip_reason)
             logger.info(f'주기적 스캔: {title} {skip_reason}')
             return False
-        item = ModelPeriodicItem(job_name, key, title, mode, action)
+        item = _take_item()
+        if item is None:
+            item = ModelPeriodicItem(job_name, key, title, mode, action)
         item.save()
         vfs_only = job.get('kind') == 'vfs'
         cur = {
@@ -1942,13 +2101,13 @@ class TaskPeriodic:
          ID(동기일 때만)}를 돌려준다. 전송은 rclone CLI로 한다 (0.9.9l).
         비동기(기본값)는 작업을 걸어 두고 job/status로 확인하면서
         기다리고, 동기는 새로고침 프로세스가 끝날 때까지 기다린다.
-        기한은 설정(VFS 새로고침 제한 시간, 기본 360분)에서 읽고,
+        기한은 설정(새로고침 진행 확인 시간, 기본 30분)에서 읽고,
         폴링 중 일시적 오류는 원인을 로그에 남기고 계속 기다린다 (0.9.9h)."""
         t0 = time.time()
         server, remote = TaskPeriodic._vfs_server(sec)
         if server is None:
             raise Exception('경로가 VFS 새로고침 규칙과 맞지 않습니다. 스캔 설정을 확인해 주세요.')
-        deadline = time.time() + _vfs_timeout_sec()
+        deadline = time.time() + _vfs_chunk_sec()
         if not _vfs_use_async():
             proc = vfs_refresh_sync_spawn(server, remote)
             if proc is None:
@@ -2002,7 +2161,7 @@ class TaskPeriodic:
         사라졌으면 'gone'을 돌려준다 — 복구 쪽이 새로고침을 다시 건다.
         기한이 됐을 때 아직 진행 중이면 기한을 연장한다 (비동기 폴링과
         같은 기준). 취소 요청이 오면 프로세스를 멈추고 취소로 끝낸다."""
-        timeout_sec = _vfs_timeout_sec()
+        timeout_sec = _vfs_chunk_sec()
         while True:
             if _cancel_requested(claim_id):
                 sync_pid_kill(pid)
@@ -2045,7 +2204,7 @@ class TaskPeriodic:
             return {'status': 'failed',
                     'message': 'VFS 새로고침 작업 기록이 사라졌고, 동기 새로고침도 시작하지 못했습니다.',
                     'duration': int(time.time() - t0), 'jobid': jobid}
-        deadline = time.time() + _vfs_timeout_sec()
+        deadline = time.time() + _vfs_chunk_sec()
         res = TaskPeriodic._wait_vfs_sync(proc.pid, remote, t0, deadline,
                                           claim_id=claim_id, title=title,
                                           proc=proc)
@@ -2066,11 +2225,13 @@ class TaskPeriodic:
          'jobid': rclone job id}를 돌려준다. 폴링 중 일시적 오류는 원인을
         로그에 남기고 계속 기다린다 — 확인 실패만으로는 실패로 확정하지
         않는다 (0.9.9h). 기한이 됐을 때 아직 진행 중이면 기한을 연장하고,
-        기한 안에 한 번도 확인이 안 됐을 때만 실패로 확정한다.
+        확인 불가 상태가 설정 시간만큼 계속됐을 때만 실패로 확정한다.
+        설정이 0이면 확인 불가여도 실패로 확정하지 않고 계속 기다린다.
         작업 기록이 사라진 경우(not_found) — 진행 중인 것을 본 적이
         있으면(끝난 뒤 기록이 만료된 경우) 동기로 한 번 더 걸어 끝내고
         스캔으로 진행하고, 본 적이 없으면 지금처럼 실패로 끝낸다 (0.9.9l)."""
-        timeout_sec = _vfs_timeout_sec()
+        timeout_sec = _vfs_chunk_sec()
+        allow_sec = _vfs_timeout_sec()
         last_ok = None
         while True:
             if time.time() >= deadline:
@@ -2100,9 +2261,11 @@ class TaskPeriodic:
                     return {'status': 'failed',
                             'message': 'VFS 새로고침 작업 기록을 찾을 수 없습니다.',
                             'duration': int(time.time() - t0), 'jobid': jobid}
-                if last_ok is None or time.time() - last_ok >= timeout_sec:
+                if allow_sec is not None and (
+                        last_ok is None
+                        or time.time() - last_ok >= allow_sec):
                     return {'status': 'failed',
-                            'message': f'VFS 새로고침 확인이 제한 시간({_fmt_wait(timeout_sec)}) 안에 되지 않았습니다.',
+                            'message': f'VFS 새로고침 상태를 {_fmt_wait(allow_sec)} 동안 확인할 수 없어 실패로 정리합니다.',
                             'duration': int(time.time() - t0), 'jobid': jobid}
                 deadline = time.time() + VFS_POLL_SEC * 6
             if _cancel_requested(claim_id):
@@ -2138,7 +2301,7 @@ class TaskPeriodic:
         """스캔을 전송하고 완료까지 기다린다.
         {'status': done|failed|cancelled, 'message', 'job_id', 'stats',
          'duration': 초}를 돌려준다. 기한(설정 periodic_scan_timeout_min,
-        기본 360분)이 있고, 폴링 중 일시적 오류는 원인을 로그에 남기고
+        기본 30분)이 있고, 폴링 중 일시적 오류는 원인을 로그에 남기고
         계속 기다린다 — 확인 실패만으로는 실패로 확정하지 않는다 (0.9.9h).
         job 조회에서 404를 받으면 즉시 실패로 끝낸다 (W3).
         claim_id — 취소 요청을 이 작업 것으로만 확인하기 위한 식별자다."""
@@ -2171,16 +2334,18 @@ class TaskPeriodic:
         """compat job 완료까지 폴링한다. _do_scan과 재시작 복구가 함께 쓴다.
         {'status': done|failed|cancelled, 'message', 'job_id', 'stats',
          'duration': 초}를 돌려준다. 기한(설정 periodic_scan_timeout_min,
-        기본 360분)이 됐을 때 shyni에서 스캔이 아직 진행 중이면 기한을
+        기본 30분)이 됐을 때 shyni에서 스캔이 아직 진행 중이면 기한을
         연장하며 계속 기다린다. 폴링 중 일시적 오류는 원인을 로그에 남기고
         계속 기다린다 — 확인 실패만으로는 실패로 확정하지 않는다 (0.9.9h).
         실패 확정은 shyni가 직접 failed라고 답하거나, 작업 기록이 없을 때
-        (404), 또는 기한 안에 한 번도 확인이 안 됐을 때만 한다.
+        (404), 또는 확인 불가 상태가 설정 시간만큼 계속됐을 때만 한다.
+        설정이 0이면 확인 불가여도 실패로 확정하지 않고 계속 기다린다.
         job 조회에서 404를 받으면 즉시 실패로 끝낸다 (W3).
         section_key가 있으면 60초마다 스캔 진행률을 현황에 기록한다
         (진행 표시용 — 완료 판정은 job 폴링이 계속 맡는다).
         claim_id — 취소 요청을 이 작업 것으로만 확인하기 위한 식별자다."""
-        timeout_sec = _scan_timeout_sec()
+        timeout_sec = _scan_chunk_sec()
+        allow_sec = _scan_timeout_sec()
         deadline = time.time() + timeout_sec
         last_ok = None
         poll_count = 0
@@ -2239,12 +2404,14 @@ class TaskPeriodic:
                             'message': '스캔 작업 기록을 찾을 수 없습니다.',
                             'job_id': job_id, 'stats': None,
                             'duration': int(time.time() - t0)}
-                # 조회 실패 — 기한 안에 한 번이라도 확인이 됐으면 잠깐
-                # 뒤에 다시 확인한다. 기한 내내 확인이 안 됐으면 그때
-                # 실패로 확정한다 (0.9.9h).
-                if last_ok is None or time.time() - last_ok >= timeout_sec:
+                # 조회 실패 — 한 번이라도 확인이 됐으면 잠깐 뒤에 다시
+                # 확인한다. 확인 불가 상태가 설정 시간만큼 계속됐을 때만
+                # 실패로 확정하고, 설정이 0이면 확정하지 않는다 (0.9.9h).
+                if allow_sec is not None and (
+                        last_ok is None
+                        or time.time() - last_ok >= allow_sec):
                     return {'status': 'failed',
-                            'message': f'스캔 확인이 제한 시간({_fmt_wait(timeout_sec)}) 안에 되지 않았습니다. '
+                            'message': f'스캔 상태를 {_fmt_wait(allow_sec)} 동안 확인할 수 없어 실패로 정리합니다. '
                                        'shyni 웹에서 스캔 상태를 확인해 주세요.',
                             'job_id': job_id, 'stats': None,
                             'duration': int(time.time() - t0)}
@@ -2720,9 +2887,9 @@ class TaskPeriodic:
                     except Exception:
                         started_ts = None
                     if started_ts:
-                        deadline = started_ts + _vfs_timeout_sec()
+                        deadline = started_ts + _vfs_chunk_sec()
                     else:
-                        deadline = time.time() + _vfs_timeout_sec()
+                        deadline = time.time() + _vfs_chunk_sec()
                     cur['vfs_job'] = jobid
                     _upsert_current(cur)
                     # 이력 행에도 rclone 작업 번호를 남긴다 — 복구 후
@@ -2763,9 +2930,9 @@ class TaskPeriodic:
                     except Exception:
                         started_ts = None
                     if started_ts:
-                        deadline = started_ts + _vfs_timeout_sec()
+                        deadline = started_ts + _vfs_chunk_sec()
                     else:
-                        deadline = time.time() + _vfs_timeout_sec()
+                        deadline = time.time() + _vfs_chunk_sec()
                     cur['vfs_pid'] = vfs_pid
                     _upsert_current(cur)
                     t0 = time.time()

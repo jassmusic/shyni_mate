@@ -4,7 +4,8 @@ import time
 from .model_periodic import ModelPeriodicItem
 from .mod_status import ModuleStatus
 from .setup import *
-from .task_periodic import (LIBRARY_BUSY_MESSAGE, TaskPeriodic,
+from .task_periodic import (DASHBOARD_JOB_IDX, LIBRARY_BUSY_MESSAGE,
+                            TaskPeriodic,
                             _cancel_requested, _clear_resume_current,
                             _record_start_error, _same_job_busy,
                             _same_library_busy, add_pending_entry,
@@ -139,19 +140,23 @@ class ModulePeriodic(PluginModuleBase):
             # 진행 중 표시 정리 시간(분) — 진행 상태를 확인할 방법이 없을 때
             # 이 시간이 지나면 '중단됨'으로 정리한다. 0이면 끈다 (기본값 30)
             f'{self.name}_stuck_timeout_min': '30',
-            # VFS 새로고침 제한 시간(분) — 라이브러리 새로고침이 끝나기를
-            # 이 시간까지 기다린다. 넘기면 그 라이브러리는 실패로 끝나고
-            # 스캔은 보내지 않는다. 0 이하면 기본값으로 동작한다 (기본값 360)
-            f'{self.name}_vfs_timeout_min': '360',
+            # 새로고침 진행 확인 시간(분) — 라이브러리 새로고침이 끝나기를
+            # 기다린다. 진행 중이면 계속 기다리고, 새로고침 상태를 확인할
+            # 수 없는 상황이 이 시간만큼 계속되면 실패로 정리한다.
+            # 설정이 없거나 음수면 기본값, 0이면 임의로 끝내지 않는다
+            # (확인 불가여도 계속 기다린다) (기본값 30)
+            f'{self.name}_vfs_timeout_min': '30',
             # VFS 비동기 사용 — 켜면(기본값) 새로고침 작업을 걸어 두고
             # 완료를 확인하면서 기다리고, 끄면 새로고침이 끝날 때까지
             # 기다리는 동기 방식으로 진행한다.
             f'{self.name}_vfs_use_async': 'True',
-            # 스캔 대기 기한(분) — 스캔이 끝나기를 이 시간까지 기다린다.
+            # 스캔 진행 확인 시간(분) — 스캔이 끝나기를 기다린다.
             # 기한이 됐을 때 shyni에서 스캔이 아직 진행 중이면 이 시간만큼
-            # 기한을 연장하며 계속 기다린다. 0 이하면 기본값으로 동작한다 (기본값 360)
-            f'{self.name}_scan_timeout_min': '360',
-            # 작업 대기 시간(분) — 앞선 작업이 돌고 있을 때 이 시간까지
+            # 기한을 연장하며 계속 기다린다. 스캔 상태를 확인할 수 없는
+            # 상황이 이 시간만큼 계속되면 실패로 정리한다. 설정이 없거나
+            # 음수면 기본값, 0이면 임의로 끝내지 않는다 (기본값 30)
+            f'{self.name}_scan_timeout_min': '30',
+            # 작업 시작 대기 시간(분) — 앞선 작업이 돌고 있을 때 이 시간까지
             # 기다렸다가 끝나면 이어서 실행한다. 0이면 기다리지 않는다 (기본값 360)
             f'{self.name}_max_wait_min': '360',
         }
@@ -384,6 +389,9 @@ class ModulePeriodic(PluginModuleBase):
                 # 복구 작업이 뜨지 않으면 이 항목이 남아 작업 수정을 영원히 막는다.
                 if (cur.get('stage') == 'waiting'
                         and cur.get('resume_item_id') is not None):
+                    continue
+                # 대시보드 단건 실행은 작업 정의가 없어 지킬 것이 없다.
+                if cur.get('job_idx') == DASHBOARD_JOB_IDX:
                     continue
                 stored = get_jobs()
                 ridx = cur.get('job_idx')

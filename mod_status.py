@@ -18,7 +18,6 @@ logger = P.logger
 
 # 라이브러리 전체 메타 새로고침 실행 스레드 (key -> Thread). 같은 프로세스에서만 유효하다.
 _meta_refresh_threads = {}
-_vfs_scan_threads = {}
 _trash_chain_threads = {}
 # 카드 스캔 시작 직렬화 — 동시에 누른 카드 스캔이 게이트 검사를 함께
 # 통과해 자리를 초과하는 틈을 줄인다. 같은 프로세스 안에서만 유효하고,
@@ -636,23 +635,59 @@ class ModuleStatus(PluginModuleBase):
         except Exception as e:
             logger.warning(f'[현황] 대시보드 이력 VFS 소요 저장 실패: {e}')
 
+    def _launch_dashboard_run(self, key, title, action):
+        """대시보드 동작을 주기적 스캔 처리 경로(TaskPeriodic)에 넘긴다.
+
+        접수는 여기서 끝내고, 실제 처리(VFS 대기 → 스캔 전송·폴링 →
+        결과 적용 → 이력 마감)는 워커의 주기적 스캔 경로가 맡는다 —
+        게이트·취소·재시작 복구가 주기적 스캔과 같아진다.
+        start_celery는 작업이 끝날 때까지 기다리므로 전용 스레드에서
+        부른다 (복구 작업 전송과 같은 방식). 넘기는 것 자체가 실패하면
+        시작 실패 이력 행을 남긴다 (주기적 스캔의 작업 넘기기 실패와
+        같은 방식)."""
+        from .task_periodic import TaskPeriodic, fail_start
+
+        def func():
+            try:
+                self.start_celery(TaskPeriodic.start_dashboard, None,
+                                  *(key, action))
+            except Exception as e:
+                logger.error(f'[현황] 대시보드 작업 전송 실패: {e}')
+                try:
+                    with F.app.app_context():
+                        fail_start(self._DASHBOARD_JOB_NAME, 'manual',
+                                   f'작업을 넘기지 못했습니다: {e}',
+                                   section_label=title, action=action)
+                except Exception:
+                    pass
+
+        th = threading.Thread(target=func, daemon=True)
+        th.start()
+
     @classmethod
-    def _dashboard_row_set_scan_job(cls, row_id, job_id):
-        """대시보드 이력 행에 shyni 작업 번호를 남긴다 — 재시작 후 복구가
-        이 번호로 스캔 완료를 이어서 확인할 수 있다 (주기적 스캔과 같은 방식)."""
-        if not row_id or not job_id:
-            return
+    def _dashboard_run_item_status(cls, key, since):
+        """이번 대시보드 실행의 이력 행 상태 — (상태, 메시지).
+        행이 아직 없으면 (None, None). 접수 시각(since) 이후에 시작된
+        '대시보드' 새로고침 후 스캔 행 중 가장 최근 것만 본다 —
+        지난 실행의 행을 이번 실행으로 오인하지 않기 위해서다."""
         try:
             from .model_periodic import ModelPeriodicItem
             with F.app.app_context():
                 item = (F.db.session.query(ModelPeriodicItem)
-                        .filter(ModelPeriodicItem.id == row_id).first())
-                if item is None or item.status != 'running':
-                    return
-                item.shyni_job_id = str(job_id)
-                item.save()
+                        .filter(ModelPeriodicItem.job_name == cls._DASHBOARD_JOB_NAME,
+                                ModelPeriodicItem.section_key == str(key),
+                                ModelPeriodicItem.action == 'refresh_scan')
+                        .order_by(ModelPeriodicItem.id.desc()).first())
+                if item is None:
+                    return None, None
+                started = (item.start_time.strftime('%Y-%m-%d %H:%M:%S')
+                           if item.start_time else '')
+                if started and started < str(since):
+                    return None, None
+                return item.status, item.message
         except Exception as e:
-            logger.warning(f'[현황] 대시보드 이력 작업 번호 저장 실패: {e}')
+            logger.warning(f'[현황] 대시보드 실행 이력 조회 실패: {e}')
+            return None, None
 
     @staticmethod
     def _slot_seconds(started_at, finished_at=None):
@@ -703,21 +738,6 @@ class ModuleStatus(PluginModuleBase):
                                    json.dumps(data, ensure_ascii=False))
             except Exception as e:
                 logger.warning(f'[현황] 카드 스캔 신규 저장 실패: {e}')
-
-    @classmethod
-    def _card_scan_pre_max_id(cls):
-        """카드 스캔 전송 시점의 media_parts 최대 id — 신규 측정 기준점.
-        주기 스캔이 스캔 전에 기록하는 것과 같은 값이다. Relay가 꺼져
-        있거나 조회가 실패하면 None을 돌려준다 (측정 안 함)."""
-        try:
-            from . import db_support
-            if not db_support.db_ready():
-                return None
-            v = db_support.parts_max_id()
-            return int(v) if v is not None else None
-        except Exception as e:
-            logger.warning(f'[현황] 카드 스캔 기준점 기록 실패: {e}')
-            return None
 
     @classmethod
     def _maybe_measure_card_scan_new(cls, key, scan, job):
@@ -817,17 +837,18 @@ class ModuleStatus(PluginModuleBase):
 
     @staticmethod
     def _vfs_timeout_min(source=None):
-        """VFS 새로고침 제한 시간(분) — 휴지통 쪽이면 휴지통 설정,
-        그 외(주기적·대시보드)는 주기적 설정을 쓴다. 없거나 0 이하면
-        기본 360분으로 동작한다."""
+        """새로고침 진행 확인 시간(분) — 휴지통 쪽이면 휴지통 설정,
+        그 외(주기적·대시보드)는 주기적 설정을 쓴다. 없거나 음수면
+        기본 30분을 돌려주고, 0이면 제한 없음(0)을 돌려준다 —
+        0이면 대시보드 쪽 기한 정리도 건너뛴다."""
         key = ('trash_vfs_timeout_min' if source == 'trash'
                else 'periodic_vfs_timeout_min')
         try:
             val = P.ModelSetting.get_int(key)
         except Exception:
             val = None
-        if val is None or val <= 0:
-            return 360
+        if val is None or val < 0:
+            return 30
         return val
 
     @staticmethod
@@ -904,13 +925,13 @@ class ModuleStatus(PluginModuleBase):
                     pass
             if vfs.get('status') == 'running' and cls._started_over_min(
                     vfs, cls._vfs_timeout_min(vfs.get('source'))):
-                # VFS 새로고침 제한 시간 초과 — 대시보드 새로고침만은
+                # 새로고침 진행 확인 시간 초과 — 대시보드 새로고침만은
                 # 여기가 아니면 기한이 없어 계속 진행 중으로 남는다.
                 # 새로고침 후 스캔은 실행 스레드도 같은 기한을 보지만,
                 # 이력 행 끝내기는 한 번만 되게 돼 있어 겹쳐도 괜찮다.
                 vfs['status'] = 'failed'
                 vfs['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                vfs['error'] = 'VFS 새로고침이 제한 시간 안에 끝나지 않았습니다.'
+                vfs['error'] = 'VFS 새로고침이 진행 확인 시간 안에 끝나지 않았습니다.'
                 logger.warning(f"[현황] VFS 새로고침 기한 초과로 정리: 섹션 {key} job {vfs['job']}")
                 changed = True
                 row_id = vfs.get('history_row_id')
@@ -1905,30 +1926,40 @@ class ModuleStatus(PluginModuleBase):
                 job = state.get(kind)
                 if job and job.get('status') == 'running':
                     return jsonify({'ret': 'fail', 'msg': f"이미 진행 중인 작업이 있습니다 ({kind}). 끝난 뒤에 다시 시도해 주세요."})
+            if sub in ('vfs_refresh', 'vfs_scan', 'scan'):
+                # 주기적·휴지통 진행 상태에 같은 라이브러리 작업이 있어도
+                # 중복 시작 금지 — 현황 슬롯은 워커가 섹션을 시작할 때
+                # 채워지므로, 접수 직후의 틈은 진행 상태 쪽으로 막는다.
+                # 대기 중인 작업은 자리를 예약하지 않으니 세지 않는다
+                # (주기적 스캔의 규칙 1과 같은 기준).
+                try:
+                    from .task_periodic import get_currents as _periodic_currents
+                    from .task_trash import get_trash_currents as _trash_currents
+                    for c in list(_periodic_currents()) + list(_trash_currents()):
+                        if (str(c.get('section_key')) == str(key)
+                                and c.get('stage') != 'waiting'):
+                            return jsonify({'ret': 'fail', 'msg': '이미 진행 중인 작업이 있습니다. 끝난 뒤에 다시 시도해 주세요.'})
+                except Exception:
+                    pass
 
             if sub == 'vfs_refresh':
                 addr, remote = self._rc_target(sec['path'])
                 if not addr:
                     return jsonify({'ret': 'fail', 'msg': '이 라이브러리 경로가 VFS 새로고침 규칙과 맞지 않습니다. 스캔 설정의 규칙을 확인해 주세요.'})
-                try:
-                    ret = self._rc(addr, 'vfs/refresh',
-                                   {'dir': remote, 'recursive': 'true', '_async': 'true'})
-                except Exception as e:
-                    return jsonify({'ret': 'fail', 'msg': f'VFS 새로고침을 시작하지 못했습니다: {e}'})
-                row_id = self._dashboard_row_create(key, sec['title'], 'refresh')
-                state['vfs'] = {'job': ret.get('jobid'), 'path': sec['path'],
-                                'started_at': now, 'finished_at': None, 'status': 'running',
-                                'history_row_id': row_id}
-                self._set_state(key, state)
-                logger.info(f"[현황] VFS 새로고침 시작: {sec['title']} job {ret.get('jobid')} ({remote})")
+                # 실제 새로고침은 주기적 스캔 경로가 맡는다 (전송 방식도
+                # 그쪽 CLI 통일을 따른다). 여기는 접수만 한다.
+                self._launch_dashboard_run(key, sec['title'], 'refresh')
+                logger.info(f"[현황] VFS 새로고침 시작: {sec['title']} (주기적 스캔 경로로 처리)")
                 return jsonify({'ret': 'success', 'msg': f"{sec['title']} VFS 새로고침을 시작했습니다."})
 
             if sub == 'vfs_scan':
                 # 누른 시점에 같은 라이브러리가 스캔 중이거나 자리가
-                # 없으면 새로고침부터 시작하지 않는다. 새로고침이 끝날
-                # 때 자리가 찼으면 스캔은 취소된다.
-                # 자리 검사부터 표시 기록까지 락으로 묶어, 동시에 누른
-                # 카드가 자리를 겹쳐 세는 것을 막는다.
+                # 없으면 새로고침부터 시작하지 않는다. 자리 검사부터
+                # 접수까지 락으로 묶어, 동시에 누른 카드가 자리를 겹쳐
+                # 세는 것을 막는다. 실제 처리(VFS 대기 → 스캔)는
+                # 주기적 스캔 경로가 맡고, 게이트는 그쪽에서도 다시
+                # 본다 — 접수 때 통과해도 실행 때 자리가 차면 건너뜀으로
+                # 끝난다 (주기적 수동 실행과 같은 동작).
                 with _library_scan_gate_lock:
                     gate_msg = self.library_gate_check(key)
                     if gate_msg:
@@ -1936,21 +1967,8 @@ class ModuleStatus(PluginModuleBase):
                     addr, remote = self._rc_target(sec['path'])
                     if not addr:
                         return jsonify({'ret': 'fail', 'msg': '이 라이브러리 경로가 VFS 새로고침 규칙과 맞지 않습니다. 스캔 설정의 규칙을 확인해 주세요.'})
-                    try:
-                        ret = self._rc(addr, 'vfs/refresh',
-                                       {'dir': remote, 'recursive': 'true', '_async': 'true'})
-                    except Exception as e:
-                        return jsonify({'ret': 'fail', 'msg': f'VFS 새로고침을 시작하지 못했습니다: {e}'})
-                    row_id = self._dashboard_row_create(key, sec['title'], 'refresh_scan')
-                    state['vfs'] = {'job': ret.get('jobid'), 'path': sec['path'],
-                                    'started_at': now, 'finished_at': None, 'status': 'running',
-                                    'then_scan': True, 'history_row_id': row_id}
-                    self._set_state(key, state)
-                th = threading.Thread(target=self._run_vfs_scan,
-                                      args=(key, sec['title'], ret.get('jobid')), daemon=True)
-                _vfs_scan_threads[str(key)] = th
-                th.start()
-                logger.info(f"[현황] 새로고침 후 스캔 시작: {sec['title']} job {ret.get('jobid')} ({remote})")
+                    self._launch_dashboard_run(key, sec['title'], 'refresh_scan')
+                logger.info(f"[현황] 새로고침 후 스캔 시작: {sec['title']} (주기적 스캔 경로로 처리)")
                 if then_trash:
                     st2 = self._get_state(key)
                     st2['trash'] = {'job': None, 'mode': 'refresh_scan_empty',
@@ -1958,7 +1976,7 @@ class ModuleStatus(PluginModuleBase):
                                     'status': 'running'}
                     self._set_state(key, st2)
                     cth = threading.Thread(target=self._run_scan_trash,
-                                           args=(key, sec['title']), daemon=True)
+                                           args=(key, sec['title'], now), daemon=True)
                     _trash_chain_threads[str(key)] = cth
                     cth.start()
                     logger.info(f"[현황] 스캔 후 휴지통 비우기 연결: {sec['title']}")
@@ -2023,41 +2041,17 @@ class ModuleStatus(PluginModuleBase):
                                 'msg': f"{sec['title']} 메타 새로고침을 시작했습니다. {scope_label} {len(ids)}개를 순서대로 처리합니다."})
 
             if sub == 'scan':
-                # 게이트 검사부터 전송·표시까지 직렬화한다 — 동시에 누른
+                # 게이트 검사부터 접수까지 직렬화한다 — 동시에 누른
                 # 카드 스캔이 검사를 함께 통과하지 않게 한다.
+                # 실제 전송·폴링·결과 적용은 주기적 스캔 경로가 맡는다
+                # (신규 측정 기준점도 그쪽이 같은 방식으로 기록한다).
                 with _library_scan_gate_lock:
                     gate_msg = self.library_gate_check(key)
                     if gate_msg:
                         return jsonify({'ret': 'fail', 'msg': gate_msg})
-                    url, token = ShyniBackend.get_config()
-                    # 신규 측정 기준점 — 스캔 전송 전에 기록한다 (주기 스캔과 동일 방식).
-                    pre_max_id = self._card_scan_pre_max_id()
-                    try:
-                        res = requests.get(f"{url}/library/sections/{key}/refresh",
-                                           headers={'X-Plex-Token': token, 'Accept': 'application/json'},
-                                           timeout=30)
-                        res.raise_for_status()
-                    except Exception as e:
-                        return jsonify({'ret': 'fail', 'msg': f'스캔 전송에 실패했습니다: {e}'})
-                    job_id = res.headers.get('X-Job-Id')
-                    if not job_id:
-                        try:
-                            body = res.json()
-                            if isinstance(body, dict):
-                                job_id = body.get('job_id') or body.get('jobId') or body.get('jobID')
-                        except Exception:
-                            job_id = None
-                    row_id = self._dashboard_row_create(key, sec['title'], 'scan',
-                                                        shyni_job_id=job_id)
-                    state['scan'] = {'job': job_id, 'path': sec['path'],
-                                     'started_at': now, 'finished_at': None,
-                                     'status': 'running' if job_id else 'requested',
-                                     'history_row_id': row_id}
-                    if pre_max_id is not None:
-                        state['scan']['pre_max_id'] = pre_max_id
-                    self._set_state(key, state)
-                    logger.info(f"[현황] 스캔 전송: {sec['title']} job {job_id}")
-                    return jsonify({'ret': 'success', 'msg': f"{sec['title']} 스캔을 전송했습니다."})
+                    self._launch_dashboard_run(key, sec['title'], 'scan')
+                    logger.info(f"[현황] 스캔 시작: {sec['title']} (주기적 스캔 경로로 처리)")
+                    return jsonify({'ret': 'success', 'msg': f"{sec['title']} 스캔을 시작했습니다."})
 
             if sub == 'trash_empty':
                 url, token = ShyniBackend.get_config()
@@ -2217,150 +2211,6 @@ class ModuleStatus(PluginModuleBase):
                 'elapsed': bundle.get('elapsed')}
 
 
-    def _run_vfs_scan(self, key, title, jobid):
-        """'새로고침 후 스캔' — VFS 새로고침이 끝나면 이어서 스캔을 전송한다 (백그라운드 스레드).
-
-        새로고침이 취소·실패·중단되면 스캔은 보내지 않는다. 현황 목록 조회가
-        먼저 완료를 표시한 경우에도 스캔 단계로 넘어간다."""
-        try:
-            # 대시보드 이력 행 id — 시작 때 vfs 슬롯에 남겨 둔다.
-            # 스레드가 끝날 때(중단 포함) 이 행을 끝낸다.
-            row_id = (self._get_state(key).get('vfs') or {}).get('history_row_id')
-            proceed = False
-            # 대시보드 새로고침 후 스캔은 주기적 스캔 이력으로 가므로
-            # 주기적 스캔의 VFS 새로고침 제한 시간을 따른다.
-            deadline = time.time() + self._vfs_timeout_min() * 60
-            while time.time() < deadline:
-                st = self._get_state(key)
-                vfs = (st or {}).get('vfs') or {}
-                if vfs.get('job') != jobid:
-                    self._dashboard_row_finish(row_id, 'failed',
-                                               '새로고침이 다른 작업으로 바뀌어 중단됐습니다.')
-                    return
-                if vfs.get('status') == 'done':
-                    proceed = True
-                    break
-                if vfs.get('status') != 'running':
-                    # cancelled / failed / interrupted — 스캔으로 이어지지 않는다
-                    if vfs.get('status') == 'cancelled':
-                        self._dashboard_row_finish(row_id, 'cancelled',
-                                                   '취소 요청으로 중단했습니다.')
-                    else:
-                        self._dashboard_row_finish(
-                            row_id, 'failed',
-                            vfs.get('error') or 'VFS 새로고침이 중단됐습니다.')
-                    logger.info(f"[현황] 새로고침 후 스캔 중단: {title} (새로고침 {vfs.get('status')})")
-                    return
-                addr, _ = self._rc_target(vfs.get('path', ''))
-                if not addr:
-                    self._dashboard_row_finish(row_id, 'failed',
-                                               'VFS 새로고침 규칙에서 RC 주소를 찾지 못했습니다.')
-                    return
-                try:
-                    job = self._rc(addr, 'job/status', {'jobid': jobid})
-                except requests.HTTPError as e:
-                    body = ''
-                    try:
-                        body = e.response.text if e.response is not None else ''
-                    except Exception:
-                        body = ''
-                    if 'not found' in body:
-                        st = self._get_state(key)
-                        if st.get('vfs') and st['vfs'].get('job') == jobid \
-                                and st['vfs'].get('status') == 'running':
-                            st['vfs']['status'] = 'interrupted'
-                            st['vfs']['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                            self._set_state(key, st)
-                        self._dashboard_row_finish(row_id, 'failed',
-                                                   'VFS 새로고침 작업 기록을 찾을 수 없습니다.')
-                        logger.warning(f'[현황] 새로고침 후 스캔 중단(job 기록 없음): {title} job {jobid}')
-                        return
-                    time.sleep(10)
-                    continue
-                except Exception:
-                    time.sleep(10)
-                    continue
-                if not job.get('finished'):
-                    time.sleep(10)
-                    continue
-                st = self._get_state(key)
-                vfs = (st or {}).get('vfs') or {}
-                if vfs.get('job') != jobid or vfs.get('status') != 'running':
-                    # 그 사이 취소됐거나 목록 조회가 먼저 완료로 표시한 경우
-                    if vfs.get('job') == jobid and vfs.get('status') == 'done':
-                        proceed = True
-                    break
-                now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                if job.get('error'):
-                    vfs['status'] = 'failed'
-                    vfs['finished_at'] = now
-                    vfs['error'] = str(job['error'])[:200]
-                    self._set_state(key, st)
-                    self._dashboard_row_finish(row_id, 'failed', vfs['error'])
-                    logger.error(f'[현황] 새로고침 후 스캔 중단(새로고침 실패): {title} — {vfs["error"]}')
-                    return
-                vfs['status'] = 'done'
-                vfs['finished_at'] = now
-                self._set_state(key, st)
-                logger.info(f'[현황] VFS 새로고침 완료: 섹션 {key} job {jobid}')
-                proceed = True
-                break
-            if not proceed:
-                self._dashboard_row_finish(row_id, 'failed',
-                                           'VFS 새로고침이 제한 시간 안에 끝나지 않았습니다.')
-                logger.warning(f'[현황] 새로고침 후 스캔 시간 초과로 중단: {title} job {jobid}')
-                return
-            # 이어서 스캔 전송 — 같은 라이브러리가 스캔 중이거나
-            # 자리가 없으면 취소한다 (기다리지 않는다).
-            gate_msg = self.library_gate_check(key)
-            if gate_msg:
-                st = self._get_state(key)
-                st['scan'] = {'job': None, 'path': ((st or {}).get('vfs') or {}).get('path'),
-                              'started_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                              'finished_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                              'status': 'cancelled',
-                              'error': gate_msg}
-                self._set_state(key, st)
-                # 게이트에 걸려 스캔을 보내지 못한 것은 실패가 아니라 건너뜀이다.
-                self._dashboard_row_finish(row_id, 'skipped', gate_msg)
-                logger.warning(f'[현황] 새로고침 후 스캔 취소: {title} — {gate_msg}')
-                return
-            st = self._get_state(key)
-            vfs_path = ((st or {}).get('vfs') or {}).get('path')
-            url, token = ShyniBackend.get_config()
-            # 신규 측정 기준점 — 스캔 전송 전에 기록한다 (주기 스캔과 동일 방식).
-            pre_max_id = self._card_scan_pre_max_id()
-            try:
-                res = requests.get(f"{url}/library/sections/{key}/refresh",
-                                   headers={'X-Plex-Token': token, 'Accept': 'application/json'},
-                                   timeout=30)
-                res.raise_for_status()
-            except Exception as e:
-                self._dashboard_row_finish(row_id, 'failed', f'스캔 전송에 실패했습니다: {e}')
-                logger.error(f'[현황] 새로고침 후 스캔 전송 실패: {title} — {e}')
-                return
-            job_id = res.headers.get('X-Job-Id')
-            if not job_id:
-                try:
-                    body = res.json()
-                    if isinstance(body, dict):
-                        job_id = body.get('job_id') or body.get('jobId') or body.get('jobID')
-                except Exception:
-                    job_id = None
-            st = self._get_state(key)
-            st['scan'] = {'job': job_id, 'path': vfs_path,
-                          'started_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                          'finished_at': None,
-                          'status': 'running' if job_id else 'requested',
-                          'history_row_id': row_id}
-            if pre_max_id is not None:
-                st['scan']['pre_max_id'] = pre_max_id
-            self._set_state(key, st)
-            self._dashboard_row_set_scan_job(row_id, job_id)
-            logger.info(f'[현황] 새로고침 후 스캔 전송: {title} job {job_id}')
-        finally:
-            _vfs_scan_threads.pop(str(key), None)
-
     def _empty_trash_now(self, key):
         """휴지통 비우기를 바로 실행하고 DB 통계 재계산을 요청한다.
         (성공 여부, 오류 문구)를 돌려준다."""
@@ -2396,17 +2246,19 @@ class ModuleStatus(PluginModuleBase):
             logger.warning(f'[현황] DB 통계 재계산 요청 실패: {e}')
         return True, ''
 
-    def _run_scan_trash(self, key, title):
-        """'새로고침 후 스캔 후 비우기' — 스캔이 완료되면 이어서 휴지통을 비운다
-        (백그라운드 스레드). 스캔이 실패·중단되면 비우지 않는다."""
+    def _run_scan_trash(self, key, title, since):
+        """'새로고침 후 스캔 후 비우기' — 주기적 스캔 경로로 넘긴 스캔이
+        완료되면 이어서 휴지통을 비운다 (백그라운드 스레드).
+        완료 판정은 이번 실행의 이력 행(작업명 '대시보드')으로 한다 —
+        현황 슬롯에 남은 지난 스캔 표시를 이번 완료로 오인하지 않기
+        위해서다. 스캔이 실패·건너뜀·취소로 끝나면 비우지 않는다.
+        워커가 멈춰 이력 행이 안 끝나는 경우에 대비해, 이번 실행의
+        현황 슬롯 표시가 종결 상태면 그쪽으로도 중단한다."""
         try:
             deadline = time.time() + 12 * 3600
             while time.time() < deadline:
-                st = self._refresh_state(key, self._get_state(key))
-                scan = (st or {}).get('scan') or {}
-                vfs = (st or {}).get('vfs') or {}
-                s_status = scan.get('status')
-                if s_status == 'done':
+                item_status, _msg = self._dashboard_run_item_status(key, since)
+                if item_status == 'done':
                     trow_id = self._dashboard_row_create(key, title, 'empty', trash=True)
                     ok, err = self._empty_trash_now(key)
                     self._dashboard_row_finish(trow_id, 'done' if ok else 'failed',
@@ -2421,20 +2273,19 @@ class ModuleStatus(PluginModuleBase):
                     self._set_state(key, st)
                     logger.info(f"[현황] 스캔 후 휴지통 비우기 {'완료' if ok else '실패'}: {title} {err}")
                     return
-                if s_status in ('failed', 'cancelled', 'interrupted'):
+                if item_status in ('failed', 'skipped', 'cancelled'):
                     self._finish_trash_chain(key, '스캔이 완료되지 않아 휴지통을 비우지 않았습니다.')
                     return
-                if s_status == 'requested' and not scan.get('job'):
-                    # job id가 없어 완료를 확인할 수 없는 상태가 오래 가면 중단한다
-                    try:
-                        started_ts = datetime.strptime(scan.get('started_at') or '',
-                                                       '%Y-%m-%d %H:%M:%S').timestamp()
-                    except Exception:
-                        started_ts = 0
-                    if started_ts and time.time() - started_ts > 1800:
-                        self._finish_trash_chain(key, '스캔 상태를 확인할 수 없어 휴지통을 비우지 않았습니다.')
-                        return
-                if not scan and vfs.get('status') in ('failed', 'cancelled', 'interrupted'):
+                st = self._refresh_state(key, self._get_state(key))
+                scan = (st or {}).get('scan') or {}
+                vfs = (st or {}).get('vfs') or {}
+                scan_fresh = str(scan.get('started_at') or '') >= str(since)
+                if scan_fresh and scan.get('status') in ('failed', 'cancelled', 'interrupted'):
+                    self._finish_trash_chain(key, '스캔이 완료되지 않아 휴지통을 비우지 않았습니다.')
+                    return
+                if not scan_fresh \
+                        and str(vfs.get('started_at') or '') >= str(since) \
+                        and vfs.get('status') in ('failed', 'cancelled', 'interrupted'):
                     self._finish_trash_chain(key, '새로고침이 완료되지 않아 휴지통을 비우지 않았습니다.')
                     return
                 time.sleep(20)
