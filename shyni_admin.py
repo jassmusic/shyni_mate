@@ -625,6 +625,21 @@ def api_scan_status(library_id):
     return admin_get(f'/libraries/{lib_id}/scan/status')
 
 
+def scan_is_idle(library_id):
+    """실제 스캔이 돌고 있지 않은지 — True(멈춤)·False(진행 중)·None(확인 불가).
+
+    compat job이 running이라고 답해도 shyni가 재시작 등으로 실제 작업을
+    잃으면 스캔 상태는 idle로 남는다 (2026-11-30 item 48 실측). 취소가
+    먼저 닿은 경우도 상태만 cancelled로 남고 job 기록은 그대로라,
+    cancelled도 멈춤으로 본다. job 폴링과 교차 확인할 때 쓴다 — 단독으로
+    완료 판정에 쓰지 않고, 멈춤이 설정 시간만큼 계속될 때만 정리
+    근거로 쓴다."""
+    st = api_scan_status(library_id)
+    if not st:
+        return None
+    return st.get('status') in ('idle', 'cancelled')
+
+
 def api_cancel_scan(library_id):
     """DELETE /libraries/{id}/scan — 스캔 취소 (관리자 세션, Step5-1).
 

@@ -1093,6 +1093,40 @@ class ModuleStatus(PluginModuleBase):
                                 scan_duration=cls._slot_seconds(
                                     scan.get('started_at'), scan.get('finished_at')),
                                 pre_max_id=scan.get('pre_max_id'))
+                        else:
+                            # idle 교차 확인 (0.9.9p) — job이 running이라고
+                            # 답해도 실제 스캔 상태가 idle로 확인되는 상황이
+                            # 스캔 진행 확인 시간(주기적 설정)만큼 계속되면,
+                            # shyni가 재시작 등으로 작업을 잃은 것으로 보고
+                            # 중단으로 정리한다. 설정이 0이면 정리하지 않고,
+                            # 스캔 상태를 확인할 수 없으면 idle로 세지 않는다.
+                            try:
+                                idle_timeout_min = P.ModelSetting.get_int(
+                                    'periodic_scan_timeout_min')
+                            except Exception:
+                                idle_timeout_min = None
+                            if idle_timeout_min is None:
+                                idle_timeout_min = 30
+                            if idle_timeout_min > 0:
+                                from . import shyni_admin
+                                idle = shyni_admin.scan_is_idle(key)
+                                if idle is True:
+                                    if not scan.get('idle_since'):
+                                        scan['idle_since'] = time.time()
+                                        changed = True
+                                    elif (time.time() - float(scan['idle_since'])
+                                            >= idle_timeout_min * 60):
+                                        scan['status'] = 'interrupted'
+                                        scan['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                                        scan['error'] = 'shyni에서 스캔이 진행되고 있지 않습니다'
+                                        scan.pop('idle_since', None)
+                                        logger.warning(f"[현황] 스캔 job {scan['job']} — shyni 스캔 상태가 idle로 계속돼 중단으로 정리: 섹션 {key}")
+                                        changed = True
+                                        cls._dashboard_row_finish(
+                                            scan.get('history_row_id'), 'failed',
+                                            'shyni에서 스캔이 진행되고 있지 않아 중단으로 정리했습니다.')
+                                elif idle is False and scan.pop('idle_since', None) is not None:
+                                    changed = True
                     elif res.status_code == 404:
                         # job 기록이 사라지면(보관 기간 경과·shyni 재시작 등)
                         # 완료를 확인할 길이 없어 진행 중으로 굳는다 — 중단으로 정리한다

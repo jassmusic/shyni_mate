@@ -2339,6 +2339,9 @@ class TaskPeriodic:
         계속 기다린다 — 확인 실패만으로는 실패로 확정하지 않는다 (0.9.9h).
         실패 확정은 shyni가 직접 failed라고 답하거나, 작업 기록이 없을 때
         (404), 또는 확인 불가 상태가 설정 시간만큼 계속됐을 때만 한다.
+        job이 running이라고 답해도 실제 스캔 상태가 idle로 확인되는
+        상황이 설정 시간만큼 계속되면, shyni가 재시작 등으로 작업을
+        잃은 것으로 보고 실패로 확정한다 (0.9.9p).
         설정이 0이면 확인 불가여도 실패로 확정하지 않고 계속 기다린다.
         job 조회에서 404를 받으면 즉시 실패로 끝낸다 (W3).
         section_key가 있으면 60초마다 스캔 진행률을 현황에 기록한다
@@ -2348,7 +2351,19 @@ class TaskPeriodic:
         allow_sec = _scan_timeout_sec()
         deadline = time.time() + timeout_sec
         last_ok = None
+        idle_since = None
         poll_count = 0
+
+        def _idle_state():
+            # 실제 스캔 상태 교차 확인 (0.9.9p) — True면 idle,
+            # False면 진행 중, None이면 확인 불가(관리자 API 무응답 등).
+            if not section_key:
+                return None
+            try:
+                from . import shyni_admin
+                return shyni_admin.scan_is_idle(section_key)
+            except Exception:
+                return None
 
         def _clear_stuck(job):
             # 수집 타임아웃 실패면 shyni에 '수집 중'으로 남은 상태를
@@ -2487,6 +2502,33 @@ class TaskPeriodic:
             poll_count += 1
             if section_key and poll_count % 3 == 0:
                 _record_scan_progress(section_key)
+                # idle 교차 확인 (0.9.9p) — job이 running이라고 답해도
+                # 실제 스캔 상태가 idle인 상황이 설정 시간만큼 계속되면
+                # shyni가 작업을 잃은 것으로 보고 실패로 확정한다.
+                # 설정이 0이면 이 정리도 하지 않는다. 스캔 상태를
+                # 확인할 수 없는 경우는 idle로 세지 않는다.
+                if (allow_sec is not None and res.status_code == 200
+                        and isinstance(job, dict)):
+                    idle = _idle_state()
+                    if idle is True:
+                        if idle_since is None:
+                            idle_since = time.time()
+                            logger.info(
+                                f'[주기적 스캔] job {job_id}은 running이지만 '
+                                f'shyni 스캔 상태가 idle입니다 — 계속 '
+                                f'확인합니다 (섹션 {section_key})')
+                        elif time.time() - idle_since >= allow_sec:
+                            logger.warning(
+                                f'[주기적 스캔] job {job_id} — shyni 스캔 '
+                                f'상태가 idle로 {_fmt_wait(allow_sec)} 이상 '
+                                f'계속돼 중단으로 정리합니다 '
+                                f'(섹션 {section_key})')
+                            return {'status': 'failed',
+                                    'message': 'shyni에서 스캔이 진행되고 있지 않아 중단으로 정리했습니다.',
+                                    'job_id': job_id, 'stats': None,
+                                    'duration': int(time.time() - t0)}
+                    elif idle is False:
+                        idle_since = None
             time.sleep(SCAN_POLL_SEC)
 
     @F.celery.task

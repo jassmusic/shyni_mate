@@ -900,6 +900,9 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
     확인 실패만으로는 실패로 확정하지 않는다 (0.9.9h). 확인 불가 상태가
     설정 시간만큼 계속됐을 때만 실패로 확정하고, 설정이 0이면 확인
     불가여도 실패로 확정하지 않는다.
+    스캔 job은, job이 running이라고 답해도 실제 스캔 상태가 idle로
+    확인되는 상황이 설정 시간만큼 계속되면 shyni가 작업을 잃은 것으로
+    보고 실패로 확정한다 (0.9.9p).
     section_key가 있으면 60초마다 스캔 진행률을 현황에 기록한다 (스캔
     job만 — 비우기 job은 section_key를 넘기지 않는다). 스캔 job은 취소
     요청이 오면 shyni 스캔도 함께 취소하고 확인한다 (Step5-1). 비우기
@@ -914,7 +917,21 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
         allow = timeout
     deadline = time.time() + timeout
     last_ok = None
+    idle_since = None
     poll_count = 0
+
+    def _idle_state():
+        # 실제 스캔 상태 교차 확인 (0.9.9p) — True면 idle, False면
+        # 진행 중, None이면 확인 불가. 스캔 job만 본다 (비우기 job은
+        # section_key가 없어 해당 없음).
+        if section_key is None:
+            return None
+        try:
+            from . import shyni_admin
+            return shyni_admin.scan_is_idle(section_key)
+        except Exception:
+            return None
+
     while True:
         if time.time() >= deadline:
             # 기한 도달 — job을 한 번 더 조회해 연장 여부를 정한다.
@@ -1008,6 +1025,27 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
         poll_count += 1
         if section_key and poll_count % max(1, int(60 / max(poll_sec, 1))) == 0:
             _record_scan_progress(section_key)
+            # idle 교차 확인 (0.9.9p) — 주기적 스캔과 같은 판정.
+            if (allow is not None and res.status_code == 200
+                    and isinstance(job, dict)):
+                idle = _idle_state()
+                if idle is True:
+                    if idle_since is None:
+                        idle_since = time.time()
+                        logger.info(
+                            f'[휴지통] job {job_id}은 running이지만 shyni '
+                            f'스캔 상태가 idle입니다 — 계속 확인합니다 '
+                            f'(섹션 {section_key})')
+                    elif time.time() - idle_since >= allow:
+                        logger.warning(
+                            f'[휴지통] job {job_id} — shyni 스캔 상태가 '
+                            f'idle로 {_fmt_wait(allow)} 이상 계속돼 중단으로 '
+                            f'정리합니다 (섹션 {section_key})')
+                        return {'result': 'failed', 'job': None,
+                                'fail_message': 'shyni에서 스캔이 진행되고 있지 않아 중단으로 정리했습니다',
+                                'duration': int(time.time() - t0)}
+                elif idle is False:
+                    idle_since = None
         time.sleep(poll_sec)
 
 
@@ -1543,7 +1581,7 @@ class TaskTrash:
                                 if w['result'] != 'done':
                                     scan_failed_folders += 1
                                     from . import shyni_admin
-                                    job_err = shyni_admin.friendly_scan_error(
+                                    job_err = w.get('fail_message') or shyni_admin.friendly_scan_error(
                                         ((w.get('job') or {}).get('error') or ''),
                                         library_name=title)
                                     scan_results[folder] = {
