@@ -915,9 +915,9 @@ def _fmt_wait(sec):
 def _same_job_busy(name):
     """같은 이름의 작업이 이미 돌거나 기다리고 있으면 True.
     스케줄이 겹쳐 같은 작업이 두 번 도는 것을 막는다.
-    아직 시작하지 않은 복구 항목('waiting')은 세지 않는다 — 복구
-    작업이 뜨지 않으면 이 항목이 영원히 남아 뒤의 실행을 전부 막아
-    버린다. 복구 작업이 뜨면 단계를 바꿔 다시 센다."""
+    복구 항목은 등록할 때부터 실제 단계라 처음부터 센다
+    (2026-11-30 개선) — 실제로 돌고 있는 실행이기 때문이다.
+    'waiting'으로 남은 복구 항목(옛 표시)이 있으면 세지 않는다."""
     try:
         for cur in get_currents():
             if (cur.get('stage') == 'waiting'
@@ -1531,6 +1531,21 @@ def _own_prev_current(old_curs, item_id, section_key):
     return live or {}
 
 
+def _resume_entry_stage(t):
+    """복구 항목의 시작 단계 — 이력 행만으로 정한다 (순수 함수).
+    shyni 작업 번호가 있으면 스캔 단계, 없으면 동작 값으로 가른다.
+    _resume이 복구 작업 시작 때 정하는 단계와 같은 규칙이다.
+    등록할 때부터 실제 단계를 넣는다 — 종전에는 'waiting'으로
+    등록해 복구 작업이 뜰 때 바꿨는데, 워커가 밀리는 서버에서는
+    그 사이 게이트가 이 실행을 세지 않고 작업관리에도 '대기중'
+    으로 보여, 돌고 있는 스캔이 안 도는 것처럼 보였다
+    (2026-11-30 친구 서버 실측으로 개선)."""
+    if t.get('job_id'):
+        return 'scan'
+    kind, use_vfs = periodic_action_to_kind_use_vfs(t.get('action'))
+    return 'vfs' if (kind == 'vfs' or use_vfs) else 'scan'
+
+
 def _make_resume_entry(t, prev, run_id_text):
     """복구 대상 1건의 진행 상태 항목을 만든다 — 순수 함수
     (하니스 검증용). 시작 시각은 그 항목 자신의 옛 표시에 있으면
@@ -1549,7 +1564,7 @@ def _make_resume_entry(t, prev, run_id_text):
         'job_name': t['job_name'],
         'section_key': t['section_key'],
         'section_title': t['section_title'],
-        'stage': 'waiting',
+        'stage': _resume_entry_stage(t),
         'mode': t['mode'],
         'job_started_at': started or t['section_started'],
         'section_started_at': t['section_started'],
@@ -2682,10 +2697,9 @@ class TaskPeriodic:
         # 복구 작업이 전송만 되고 실행은 안 된 것이다.
         logger.info(f'[주기적 스캔 복구] {item.section_title or ""} '
                     f'복구 작업 시작 (이력 {item_id})')
-        # 복구 작업이 실제로 떴다는 표시 — 진행 상태 단계를 'waiting'에서
-        # 실제 단계로 바꾼다. resume_running이 'waiting'으로 남겨 두는
-        # 것은 복구 작업이 뜨지 않았을 때 항목이 게이트를 막지 않게
-        # 하기 위해서다. 여기서 단계를 바꿔야 이 복구가 게이트에 잡힌다.
+        # 진행 상태 단계를 실제 단계로 확정한다 — 등록할 때 이미
+        # 실제 단계를 넣지만(_make_resume_entry), 옛 표시가 섞여
+        # 들어온 경우를 여기서 바로잡는다.
         flipped = False
         try:
             _kind, use_vfs = periodic_action_to_kind_use_vfs(item.action)
@@ -2699,9 +2713,9 @@ class TaskPeriodic:
                     flipped = True
                     break
         except Exception as e:
-            # 전환에 실패하면 여기서 멈춘다 — 항목이 'waiting'인 채로
-            # 스캔이 돌면 게이트가 이 복구를 못 잡아 같은 라이브러리
-            # 스캔이 겹친다. 다음 재시작 때 다시 복구한다.
+            # 확정에 실패하면 여기서 멈춘다 — 진행 상태와 실제
+            # 단계가 어긋난 채로 두면 게이트 판단이 흔들린다.
+            # 다음 재시작 때 다시 복구한다.
             logger.error(f'[주기적 스캔 복구] 진행 상태 단계 전환 실패로 '
                          f'복구를 중단합니다: {e}')
             try:
@@ -3218,9 +3232,11 @@ class TaskPeriodic:
         프로세스가 플러그인을 따로 로드하는 틈에 방금 시작한 실행을
         중단된 작업으로 오인하면, 새 실행이 게이트에서 자기 복구
         항목에 걸려 실패하고 시스템이 멈춘다 (2026-11-25 실측).
-        복구 항목은 'waiting'으로 남겨 두고, 복구 작업이 실제로
-        뜰 때 단계를 바꾼다 — 복구 작업이 뜨지 않았을 때 항목이
-        게이트를 막는 일을 막기 위해서다."""
+        복구 항목은 등록할 때부터 실제 단계를 넣는다 — 이력 행의
+        작업 번호와 동작 값만으로 정할 수 있어, 게이트가 기동
+        직후부터 이 실행을 센다 (2026-11-30 개선). 종전에는
+        'waiting'으로 남겨 복구 작업이 뜰 때 바꿨는데, 워커가
+        밀리면 그 사이 실행이 게이트와 작업관리 표시에서 빠졌다."""
         run_id, run_exact = _ff_run_id()
         if _resume_already_done(run_id, run_exact):
             logger.info('[주기적 스캔 복구] 이 기동에서 이미 확인했으니 건너뜁니다.')
@@ -3329,8 +3345,8 @@ class TaskPeriodic:
         # 진행 중 표시 — 복구 항목을 더하고, 복구 대상이 아닌 살아 있는
         # 실행의 표시는 그대로 둔다. 통째로 갈아끼우면 살아 있는 실행의
         # 표시가 사라진다. 기동보다 전에 시작된 표시는 죽은 것으로 보고
-        # 버린다. 복구 항목은 'waiting'으로 남겨 두고 복구 작업이 뜰 때
-        # 단계를 바꾼다.
+        # 버린다. 복구 항목은 실제 단계를 넣어 등록한다
+        # (_make_resume_entry).
         try:
             entries = []
             for t in targets:
