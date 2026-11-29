@@ -604,7 +604,8 @@ function renderDetail(d) {
   if (d.emptied_count != null) {
     str += '<div style="margin-top:6px"><strong>비운 파일</strong> ';
     if (d.emptied_total == null) {
-      str += '<span style="color:#888">Relay가 꺼져 있으면 파일 목록을 볼 수 없습니다.</span>';
+      if (d.db_ready === false) str += '<span style="color:#888">Relay가 꺼져 있으면 파일 목록을 볼 수 없습니다.</span>';
+      else str += '<span style="color:#888">저장된 파일 목록이 없습니다.</span>';
     } else if (!d.emptied_total) {
       str += '<span style="color:#888">없습니다.</span>';
     } else {
@@ -631,7 +632,8 @@ function renderDetail(d) {
   if (d.retained_count != null) {
     str += '<div style="margin-top:6px"><strong>보관 기간이 남아 남은 파일</strong> ';
     if (d.retained_total == null) {
-      str += '<span style="color:#888">Relay가 꺼져 있으면 파일 목록을 볼 수 없습니다.</span>';
+      if (d.db_ready === false) str += '<span style="color:#888">Relay가 꺼져 있으면 파일 목록을 볼 수 없습니다.</span>';
+      else str += '<span style="color:#888">저장된 파일 목록이 없습니다.</span>';
     } else if (!d.retained_total) {
       str += '<span style="color:#888">없습니다.</span>';
     } else {

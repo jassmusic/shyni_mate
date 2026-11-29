@@ -553,7 +553,8 @@ function renderDetail(d) {
   }
   // 추가 파일 목록 — 앨범(폴더) 단위 묶음
   str += '<div style="margin-top:6px"><strong>추가된 파일</strong> ';
-  // Relay가 꺼져 있으면 목록이 저장되지 않으니 실행 중에도 Relay 문구를 보여준다.
+  // Relay가 실제로 꺼져 있을 때만 Relay 문구를 보여준다. Relay가 켜져
+  // 있는데 목록이 없으면 저장되지 않은 것이니 그렇게만 적는다.
   // 단, 스캔이 실행되지 않은 행은 Relay와 무관하게 목록이 없으니 Relay 문구
   // 대신 그 사유를 보여준다 (끝난 행에만 적용 — 실행 중에는 스캔이 아직
   // 안 끝났을 수 있다).
@@ -562,8 +563,10 @@ function renderDetail(d) {
   } else if (d.append_total == null) {
     if (d.status != 'running' && d.scan_duration == null) {
       str += '<span style="color:#888">스캔이 실행되지 않아 목록이 없습니다.</span>';
-    } else {
+    } else if (d.db_ready === false) {
       str += '<span style="color:#888">Relay가 꺼져 있으면 파일 목록을 볼 수 없습니다.</span>';
+    } else {
+      str += '<span style="color:#888">저장된 파일 목록이 없습니다.</span>';
     }
   } else if (!d.append_total) {
     str += '<span style="color:#888">없습니다.</span>';
