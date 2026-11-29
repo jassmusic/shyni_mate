@@ -940,6 +940,41 @@ class ModuleStatus(PluginModuleBase):
                         row_id, 'failed', vfs['error'],
                         vfs_duration=cls._slot_seconds(vfs.get('started_at'),
                                                        vfs.get('finished_at')))
+        if vfs and vfs.get('status') == 'running' and vfs.get('job') is None:
+            # 동기 방식 새로고침 — job 번호가 없어 위의 비동기 확인을
+            # 못 탄다. 프로세스가 사라졌는데 슬롯만 running으로 남으면
+            # (재시작으로 실행 흐름이 죽은 경우) 여기서 정리한다.
+            # 살아 있는 실행 흐름이 있으면(주기적·휴지통 진행 상태에
+            # 이 섹션이 있으면) 그쪽이 정리하므로 건드리지 않는다.
+            # 기한은 새로고침 진행 확인 시간을 쓴다 — 0이면 정리도
+            # 하지 않는다 (_started_over_min이 0을 끔으로 처리).
+            from .extensions import sync_pid_state
+            if sync_pid_state(vfs.get('pid')) == 'gone':
+                source = vfs.get('source')
+                alive = False
+                if source in ('periodic', 'trash'):
+                    cur_key = ('trash_current' if source == 'trash'
+                               else 'periodic_current')
+                    try:
+                        raw_cur = P.ModelSetting.get(cur_key)
+                        curs = json.loads(raw_cur) if raw_cur else None
+                        if isinstance(curs, dict):
+                            curs = [curs]
+                        alive = any(isinstance(c, dict)
+                                    and c.get('stage') != 'waiting'
+                                    and str(c.get('section_key')) == str(key)
+                                    for c in (curs or []))
+                    except Exception:
+                        alive = False
+                if not alive and cls._started_over_min(
+                        vfs, cls._vfs_timeout_min(source)):
+                    vfs['status'] = 'interrupted'
+                    vfs['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    logger.warning(f'[현황] VFS 새로고침(동기) 프로세스가 없어 중단으로 정리: 섹션 {key}')
+                    changed = True
+                    cls._dashboard_row_finish(
+                        vfs.get('history_row_id'), 'failed',
+                        'VFS 새로고침이 중단됐습니다.')
         meta = state.get('meta')
         if meta and meta.get('status') == 'running' \
                 and str(key) not in _meta_refresh_threads:
@@ -1861,12 +1896,32 @@ class ModuleStatus(PluginModuleBase):
                 # '작업이 취소되었습니다'로 표시할 수 있게 한다.
                 # 주기적 스캔이 이 라이브러리를 실행 중이면 그쪽 취소를 요청한다
                 # (task_periodic이 이 모듈을 참조하므로 순환을 피하려 안에서 가져온다)
-                from .task_periodic import get_currents, request_cancel
+                from .task_periodic import (get_currents, request_cancel,
+                                            _remove_current)
                 cur = None
                 for c in get_currents():
                     if str(c.get('section_key')) == str(key):
                         cur = c
                         break
+                if cur is not None and (cur.get('stage') or '') != 'waiting':
+                    # 진행 상태만 남고 실행 중 이력이 없으면 죽은 실행의
+                    # 잔재다 — 취소 요청을 넣어도 받는 흐름이 없어
+                    # 영원히 '취소중'으로 남는다. 잔재를 지우고 아래
+                    # 슬롯 기준 취소로 넘긴다. 확인이 실패하면 기존
+                    # 동작(취소 요청)을 유지한다.
+                    item_alive = True
+                    try:
+                        from .model_periodic import ModelPeriodicItem
+                        rows = (F.db.session.query(ModelPeriodicItem.section_key)
+                                .filter(ModelPeriodicItem.status == 'running')
+                                .all())
+                        item_alive = any(str(r[0]) == str(key) for r in rows)
+                    except Exception:
+                        item_alive = True
+                    if not item_alive:
+                        logger.info(f'[현황] 죽은 실행의 진행 상태를 정리하고 슬롯 취소를 시도합니다: {sec["title"]}')
+                        _remove_current(cur.get('claim_id'))
+                        cur = None
                 if cur is not None:
                     request_cancel(cur.get('claim_id'))
                     logger.info(f"[현황] 주기적 스캔 취소 요청: {sec['title']}")
@@ -1921,6 +1976,22 @@ class ModuleStatus(PluginModuleBase):
                     self._dashboard_row_finish(vfs.get('history_row_id'), 'cancelled',
                                                '취소 요청으로 중단했습니다.')
                     logger.info(f"[현황] VFS 새로고침 취소: {sec['title']} job {vfs['job']}")
+                    return jsonify({'ret': 'success', 'stage': 'vfs', 'cancelled': True,
+                                    'msg': f"{sec['title']} VFS 새로고침을 취소했습니다."})
+                if vfs and vfs.get('status') == 'running' and vfs.get('job') is None \
+                        and vfs.get('pid'):
+                    # 동기 방식 새로고침 — job 번호가 없어 위 비동기
+                    # 분기를 못 탄다. 프로세스가 살아 있으면 멈추고,
+                    # 이미 없으면 슬롯만 취소로 정리한다.
+                    from .extensions import sync_pid_kill, sync_pid_state
+                    if sync_pid_state(vfs['pid']) == 'running':
+                        sync_pid_kill(vfs['pid'])
+                    vfs['status'] = 'cancelled'
+                    vfs['finished_at'] = now
+                    self._set_state(key, state)
+                    self._dashboard_row_finish(vfs.get('history_row_id'), 'cancelled',
+                                               '취소 요청으로 중단했습니다.')
+                    logger.info(f"[현황] VFS 새로고침(동기) 취소: {sec['title']} pid {vfs['pid']}")
                     return jsonify({'ret': 'success', 'stage': 'vfs', 'cancelled': True,
                                     'msg': f"{sec['title']} VFS 새로고침을 취소했습니다."})
                 scan = state.get('scan')
