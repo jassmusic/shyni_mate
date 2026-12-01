@@ -19,6 +19,19 @@ class Task:
     # 다시 시작한다. 감시 자체는 가벼운 확인만 하므로 자주 돌릴 필요가 없다
     WATCH_INTERVAL = 60
 
+    # 파일체크 주기 정체 감시 — 2026-12-01 NAS400에서 파일체크 스레드가
+    # 07:08:21 주기 도중에 멈춰 요약 캐시·신규 전송이 80분간 같이 멈췄다.
+    # 스레드는 죽지 않아 기존 is_alive 감시는 못 잡았고, 걸린 지점은
+    # 외부에서 특정할 수 없었다. 주기 완료 시각과 현재 단계를 기록해 두고,
+    # 감시가 10분 넘게 완료가 없으면 세대를 올려 새 스레드로 교체한다.
+    # 옛 스레드는 풀리면 세대 검사에서 스스로 종료한다.
+    # (정상 주기는 최대 90초 + 수면 최대 300초라 완료 간격은 390초 안이다.)
+    STUCK_CYCLE_SEC = 600
+    _cycle_generation = 0
+    _last_cycle_done_ts = 0.0
+    _cycle_stage = 'idle'
+    _cycle_stage_ts = 0.0
+
     # 디스크 양보 임계값 기본값 — /proc/pressure/io의 full avg10(%)이 이 값 이상이면
     # 신규 전송을 한 주기 미룬다. FF 웹이 10초 넘게 늦어졌던 사고 때 실측이
     # 60%였고, 평소 스캔 부하에서는 그 아래에 머무는 값으로 잡았다.
@@ -73,27 +86,66 @@ class Task:
             return None
 
     @staticmethod
+    def _set_cycle_stage(stage):
+        """현재 주기 단계를 기록한다 — 정체 시 어느 단계에서 멈췄는지
+        화면·로그에서 바로 알 수 있게 설정에도 남긴다."""
+        Task._cycle_stage = stage
+        Task._cycle_stage_ts = time.time()
+        try:
+            P.ModelSetting.set('scan_cycle_stage',
+                               json.dumps({'stage': stage, 'ts': Task._cycle_stage_ts}))
+        except Exception:
+            pass
+
+    @staticmethod
     def _ensure_filecheck_thread():
         """파일체크 스레드가 없거나 죽어 있으면 새로 만들어 시작한다.
 
         죽은 스레드 객체는 start()로 다시 살릴 수 없어, None 검사만으로는
-        재시작이 안 된다 — is_alive()까지 확인해 새로 만든다."""
+        재시작이 안 된다 — is_alive()까지 확인해 새로 만든다.
+        스레드에는 현재 세대를 넘겨, 감시가 세대를 올려 교체한 옛 스레드가
+        풀려도 다시 일하지 않고 스스로 종료하게 한다."""
         if Task.filecheck_thread is None or not Task.filecheck_thread.is_alive():
-            Task.filecheck_thread = threading.Thread(target=Task.filecheck_thread_function, args=())
+            Task.filecheck_thread = threading.Thread(target=Task.filecheck_thread_function,
+                                                     args=(Task._cycle_generation,))
             Task.filecheck_thread.daemon = True
             Task.filecheck_thread.start()
+            # 첫 주기가 끝날 때까지의 유예 시간이다.
+            Task._last_cycle_done_ts = time.time()
             P.logger.info("SHYNI SCAN 대기")
 
     @staticmethod
     def watch_function():
         """파일체크 스레드 생존 감시 — 주기마다 살아 있는지 확인하고,
-        죽어 있으면 다시 시작한다. 감시 루프 자체는 예외가 나도 멈추지 않는다."""
+        죽어 있으면 다시 시작한다. 감시 루프 자체는 예외가 나도 멈추지 않는다.
+
+        죽은 경우뿐 아니라, 살아는 있지만 주기 완료가 STUCK_CYCLE_SEC을
+        넘긴 정체도 감지해 세대를 올려 새 스레드로 교체한다 (2026-12-01
+        NAS400 실측 — 스레드는 살아 있고 주기만 80분간 멈춤)."""
         while True:
             time.sleep(Task.WATCH_INTERVAL)
             try:
-                if Task.filecheck_thread is not None and not Task.filecheck_thread.is_alive():
+                thread = Task.filecheck_thread
+                was_alive = thread is not None and thread.is_alive()
+                if not was_alive:
                     logger.warning('[Scan] 파일체크 스레드가 멈춘 것을 감지했습니다 — 다시 시작합니다')
                 Task._ensure_filecheck_thread()
+                # 막 시작한 스레드에는 정체 판정을 건너뛴다 — 첫 주기가
+                # 끝나기도 전에 교체하는 것을 막기 위함이다.
+                if was_alive:
+                    done_ts = Task._last_cycle_done_ts
+                    if done_ts > 0 and time.time() - done_ts > Task.STUCK_CYCLE_SEC:
+                        logger.warning(
+                            f"[Scan] 파일체크 주기가 {Task.STUCK_CYCLE_SEC}초 넘게 완료되지 않았습니다 "
+                            f"(마지막 완료 {int(time.time() - done_ts)}초 전, 단계={Task._cycle_stage}) — 새 스레드로 교체합니다")
+                        Task._cycle_generation += 1
+                        Task.filecheck_thread = threading.Thread(
+                            target=Task.filecheck_thread_function,
+                            args=(Task._cycle_generation,))
+                        Task.filecheck_thread.daemon = True
+                        Task.filecheck_thread.start()
+                        # 새 스레드의 첫 주기가 끝날 때까지의 유예 시간이다.
+                        Task._last_cycle_done_ts = time.time()
             except Exception as e:
                 logger.error(f'[Scan] 파일체크 스레드 감시 오류: {e}')
 
@@ -192,13 +244,20 @@ class Task:
             logger.error(f'[Scan] 진행현황 캐시 저장 실패: {e}')
 
     @staticmethod
-    def filecheck_thread_function():
+    def filecheck_thread_function(gen=0):
         # 빈 큐가 이어진 횟수 — 수면 구간에서 주기를 늘리는 데 쓴다.
         empty_streak = 0
         while True:
+            # 세대가 바뀌면 이 스레드는 교체된 옛 스레드다 — 전송을 하지 않고
+            # 스스로 종료한다. 주기 도중 풀려도 전송 루프 안의 검사에서
+            # 멈추고, 여기까지 와서도 종료한다.
+            if gen != Task._cycle_generation:
+                logger.info('[Scan] 파일체크 스레드 세대 변경 — 종료합니다')
+                return
             cycle_started = time.time()
             cycle_idle = False
             try:
+                Task._set_cycle_stage('dispatch')
                 Task.save_summary_cache()
                 # READY 건수를 먼저 센다 — 0건이면 전건 로딩(ORM 객체 생성)을
                 # 건너뛴다. 실행 중 항목의 확정 폴링은 이 아래에서 그대로
@@ -232,6 +291,9 @@ class Task:
                     logger.info(f'[Scan] 스왑 사용량이 많아 신규 전송을 한 주기 미룹니다 '
                                 f'(swap 사용량={swap_used:.0f}MB >= {mem_threshold}MB)')
                 for item in items:
+                    # 교체된 옛 스레드는 더 이상 전송하지 않는다.
+                    if gen != Task._cycle_generation:
+                        break
                     dirty = False
                     try:
                         group = None
@@ -343,13 +405,18 @@ class Task:
                 # 주기에도 진행현황 캐시가 이 시점보다 오래되지 않게 하기 위함
                 Task.save_summary_cache()
                 # 샤이니 job 상태 확정 — 주기당 1회 폴링
+                Task._set_cycle_stage('poll_running')
                 ShyniBackend.poll_running()
                 Task.save_summary_cache()
                 # 분석시간 초과로 실패 표시한 항목의 뒤늦은 종료 확인 (주기당 소수만)
+                Task._set_cycle_stage('poll_late')
                 ShyniBackend.poll_late_completions()
                 # 완료됐는데 앨범 정보가 없는 기존 항목의 메타 정보 갱신 (주기당 소수만)
+                Task._set_cycle_stage('backfill')
                 ShyniBackend.backfill_meta_notes()
                 Task.save_summary_cache()
+                Task._set_cycle_stage('idle')
+                Task._last_cycle_done_ts = time.time()
                 cycle_sec = time.time() - cycle_started
                 if cycle_sec > 90:
                     # 주기가 비정상적으로 길면 다음 정체 때 위치를 가늠할 수 있게 남긴다

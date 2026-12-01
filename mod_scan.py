@@ -167,23 +167,32 @@ class ModuleScan(PluginModuleBase):
                         summary = json.loads(raw_cache)
                     except Exception:
                         summary = None
-                # 수동 새로고침(arg1='force')인데 캐시가 15초보다 오래됐으면,
-                # 그때만 웹이 직접 한 번 계산해 바로 보여 준다 (캐시에 쓰지는
-                # 않는다 — 저장은 워커 몫이다). 버튼을 연달아 눌렀을 때를
-                # 대비해 직접 계산은 프로세스당 10초에 한 번까지만 허용하고,
-                # 계산이 실패하면 캐시 값을 그대로 쓴다.
-                if arg1 == 'force':
-                    now_ts = time.time()
-                    cache_old = summary is None or (now_ts - float(summary.get('ts') or 0)) > 15
-                    global _last_ondemand_summary
-                    if cache_old and now_ts - _last_ondemand_summary >= 10:
+                # 캐시가 낡았으면 웹이 직접 한 번 계산해 보여 주고 캐시에도
+                # 남긴다. 파일체크 워커가 주기마다 갱신하는 게 기본이지만,
+                # 워커가 멈추면(2026-12-01 NAS400 — 07:08:21 이후 80분 동결)
+                # 화면 숫자가 영원히 옛값으로 굳는다. 정상 때는 캐시가
+                # 60초 안에 갱신되므로 120초를 넘긴 건 워커가 안 돌고 있다는
+                # 뜻이고, 그때만 직접 계산한다. 직접 계산은 프로세스당
+                # 10초에 한 번까지만 허용해 DB 경합을 막는다 (2026-11-11).
+                # 수동 새로고침(force)은 종전대로 15초 기준이다.
+                now_ts = time.time()
+                cache_age = (now_ts - float(summary.get('ts') or 0)) if summary else None
+                need_fresh = (summary is None
+                              or (arg1 == 'force' and (cache_age is None or cache_age > 15))
+                              or (cache_age is not None and cache_age > 120))
+                global _last_ondemand_summary
+                if need_fresh and now_ts - _last_ondemand_summary >= 10:
+                    try:
+                        fresh = ModelScanItem.summary_counts()
+                        fresh['ts'] = now_ts
+                        _last_ondemand_summary = now_ts
+                        summary = fresh
                         try:
-                            fresh = ModelScanItem.summary_counts()
-                            fresh['ts'] = now_ts
-                            _last_ondemand_summary = now_ts
-                            summary = fresh
+                            P.ModelSetting.set('scan_summary_cache', json.dumps(summary))
                         except Exception as e:
-                            logger.error(f'[Scan] 진행현황 직접 계산 실패(캐시 사용): {e}')
+                            logger.warning(f'[Scan] 진행현황 캐시 저장 실패: {e}')
+                    except Exception as e:
+                        logger.error(f'[Scan] 진행현황 직접 계산 실패(캐시 사용): {e}')
                 if summary is None:
                     summary = ModelScanItem.summary_counts()
                     summary['ts'] = time.time()
