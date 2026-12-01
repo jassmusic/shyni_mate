@@ -208,6 +208,14 @@ class ModulePeriodic(PluginModuleBase):
         if not resumed:
             ModelPeriodicItem.set_terminated()
             P.ModelSetting.set('periodic_current', '')
+        # 낡은 상태 슬롯 정리 — 재시작으로 끊긴 실행이 남긴 '실행 중'
+        # 표시(job 없는 스캔 등)는 이력 복구가 안 건드려 그대로 남는다.
+        # (2026-12-01 NAS 실측) 대시보드를 열면 현황 읽기 때 정리되지만,
+        # 아무도 안 보면 스케줄 실행이 계속 막히므로 로드 때 한 번 더 본다.
+        try:
+            TaskPeriodic.cleanup_stale_status_slots()
+        except Exception as e:
+            logger.warning(f'[Periodic] 낡은 상태 슬롯 정리 실패: {e}')
         P.ModelSetting.set('periodic_cancel', '')
         # 대기 항목 정리 — FF 시작 때 Redis 대기열이 비어 있으면
         # 시작 전에 보낸 대기 항목은 작업이 사라진 것이니 지운다.

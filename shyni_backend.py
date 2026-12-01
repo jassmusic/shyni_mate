@@ -286,6 +286,15 @@ class ShyniBackend:
     TERMINAL_FAIL = ('FAILED', 'ERROR', 'NOT_FIND_LIBRARY', 'NOT_FIND_IN_LIBRARY', 'SKIP',
                      'ANALYZE_TIMEOUT')
 
+    # 일시 실패로 보고 자동 재전송하는 결과 — 경로·섹션을 못 찾는 경우
+    # (NOT_FIND_*)와 의도된 건너뜀(SKIP)은 다시 보내도 결과가 같아 제외한다.
+    RETRYABLE_FAIL = ('FAILED', 'ERROR', 'ANALYZE_TIMEOUT')
+    # 자동 재전송 상한 — 다 쓰면 실패로 확정한다 (무한 재전송 방지).
+    # 2026-12-01 밤 실측: 분석 시간 초과로 실패한 86건을 사람이 전부
+    # 리셋해야 했고, 리셋 후에는 대부분 1~3분 만에 완료됐다 — 그 리셋을
+    # 스스로 하게 하는 장치다.
+    AUTO_RETRY_MAX = 2
+
     @staticmethod
     def _metadata_info_for(db_item, metadata_id):
         """앨범 정보 조회 — 관리자 API 우선, Relay 폴백. 없으면 None."""
@@ -444,9 +453,62 @@ class ShyniBackend:
             # ADD 항목이 그 대상이라 표시만 조금 늦게 붙는다).
             db_item.set_status('FINISH_SHYNI', save=True)
         elif st in ShyniBackend.TERMINAL_FAIL:
+            if ShyniBackend._auto_retry(db_item, st):
+                return
             logger.warning(f'[Shyni] 처리 실패: item={db_item.id} mode={db_item.mode} 결과={st}')
             db_item.set_status('FINISH_SHYNI_FAILED', save=True)
         # RUNNING/None → READY 유지, 다음 filecheck 주기에 재판정
+
+    @staticmethod
+    def _auto_retry(db_item, st):
+        """일시 실패면 항목을 초기 상태로 되돌려 스스로 다시 전송하게 한다.
+
+        필드 정리는 수동 리셋(mod_scan의 reset_items)과 같은 집합이다 —
+        자동 재전송 횟수(auto_retry_count)만 되돌리지 않고 1 올린다.
+        상한을 다 썼거나 일시 실패가 아니면 False를 돌려주고, 호출부가
+        실패로 확정한다."""
+        if st not in ShyniBackend.RETRYABLE_FAIL:
+            return False
+        count = getattr(db_item, 'auto_retry_count', None) or 0
+        if count >= ShyniBackend.AUTO_RETRY_MAX:
+            return False
+        db_item.auto_retry_count = count + 1
+        db_item.shyni_status = None
+        db_item.in_library = None
+        db_item.shyni_job_id = None
+        db_item.shyni_started_at = None
+        db_item.shyni_phase = None
+        db_item.probe_received = None
+        db_item.probe_expected = None
+        db_item.section_id = None
+        db_item.section_type = None
+        db_item.meta_info = None
+        db_item.vfs_done = None
+        db_item.vfs_done_time = None
+        db_item.filecheck_time = None
+        db_item.filecheck_count = 0
+        db_item.process_start_time = None
+        db_item.process_finish_time = None
+        db_item.process_duration = None
+        db_item.completed_time = None
+        db_item.flag_filecheck = False
+        db_item.flag_last_filecheck = False
+        db_item.flag_db_include = False
+        db_item.flag_cancel = False
+        db_item.flag_finish = False
+        db_item.scan_folder = None
+        db_item.held = False
+        db_item.fail_reason = None
+        db_item.send_error_count = 0
+        db_item.shyni_late_result = None
+        db_item.shyni_late_finished_at = None
+        db_item.shyni_late_checked_at = None
+        db_item.reset_done = True
+        db_item.reset_time = datetime.now()
+        db_item.set_status('READY', save=True)
+        logger.warning(f'[Shyni] 일시 실패({st})로 자동 재전송 대기: item={db_item.id} '
+                       f'mode={db_item.mode} 재시도 {count + 1}/{ShyniBackend.AUTO_RETRY_MAX}')
+        return True
 
     @staticmethod
     def _refresh_path(target):

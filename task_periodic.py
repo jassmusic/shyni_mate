@@ -3396,3 +3396,67 @@ class TaskPeriodic:
             # 결과는 영원히 안 옴). 전송은 로그로 확인한다.
             threading.Thread(target=_launch, daemon=True).start()
         return True
+
+    @staticmethod
+    def cleanup_stale_status_slots():
+        """플러그인 로드 시 낡은 섹션 상태 슬롯 정리.
+
+        현황 슬롯(status_sec_N)에 '실행 중'으로 남은 항목 중 job 번호가
+        없고 소유한 실행 흐름이 없으며 설정 시간(기본 30분)이 지난 것은
+        스캔 전송 전에 죽은 기록으로 보고 중단으로 정리한다. 실제 판정과
+        정리는 ModuleStatus._refresh_state가 맡고, 여기는 모든 섹션에
+        한 번씩 불러 주는 역할만 한다.
+        (2026-12-01 NAS 실측: 방송 | 드라마·기타 슬롯이 job 없이
+        running으로 굳어 이후 스캔을 전부 막았다. 이력 복구
+        (resume_running)는 이력 행만 보고 슬롯은 안 건드려서, 재시작
+        뒤에도 슬롯이 그대로 남았다. 대시보드를 열면 현황 읽기 때
+        정리되지만, 아무도 안 보면 스케줄 실행이 계속 막히므로
+        로드 때 한 번 더 본다.)
+        job 번호가 있는 항목은 여기서 건드리지 않는다 — 이력 복구가
+        shyni 폴링으로 판정하므로, 로드 때 HTTP 확인을 하지 않는다.
+        살아 있는 실행도 건드리지 않는다 — _refresh_state가 소유자·
+        경과 시간으로 가린다. 실패해도 로드는 계속한다.
+        """
+        try:
+            from .mod_status import ModuleStatus
+        except Exception as e:
+            logger.warning(f'[주기적 스캔 복구] 낡은 상태 슬롯 정리 준비 실패: {e}')
+            return 0
+        try:
+            sections, _err = ModuleStatus._sections()
+        except Exception as e:
+            logger.warning(f'[주기적 스캔 복구] 섹션 목록 읽기 실패: {e}')
+            return 0
+        cleaned = 0
+        for sec in sections or []:
+            try:
+                key = int(sec.get('key'))
+            except Exception:
+                continue
+            try:
+                state = ModuleStatus._get_state(key)
+                # job 번호 없는 실행 중 표시만 본다 — job이 있는 건
+                # 이력 복구가 맡는다.
+                target = False
+                for slot in ('vfs', 'scan', 'trash'):
+                    entry = state.get(slot)
+                    if isinstance(entry, dict) \
+                            and entry.get('status') in ('running', 'requested') \
+                            and not entry.get('job'):
+                        target = True
+                        break
+                if not target:
+                    continue
+                before = {slot: (state.get(slot) or {}).get('status')
+                          for slot in ('vfs', 'scan', 'trash')}
+                after = ModuleStatus._refresh_state(key, state)
+                if any(before[slot] in ('running', 'requested')
+                       and (after.get(slot) or {}).get('status')
+                       not in ('running', 'requested')
+                       for slot in ('vfs', 'scan', 'trash')):
+                    cleaned += 1
+            except Exception as e:
+                logger.warning(f'[주기적 스캔 복구] 섹션 {key} 상태 정리 실패: {e}')
+        if cleaned:
+            logger.info(f'[주기적 스캔 복구] 낡은 상태 슬롯 {cleaned}개 정리')
+        return cleaned

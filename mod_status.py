@@ -1209,6 +1209,38 @@ class ModuleStatus(PluginModuleBase):
                 changed = True
                 cls._dashboard_row_finish(scan.get('history_row_id'), 'failed',
                                           '스캔 상태를 확인할 수 없어 중단으로 정리했습니다')
+        if scan and scan.get('status') == 'running' and not scan.get('job'):
+            # job 번호가 없는 running 표시 — 스캔 전송 전에 죽은 기록이다.
+            # (2026-12-01 NAS 실측: 방송 | 드라마·기타 슬롯이 job 없이
+            # running으로 굳어 이후 스캔을 전부 막았고, 이 분기가 없어
+            # 아무도 정리하지 않았다. requested만 정리되던 자리다.)
+            # 소유한 실행 흐름(주기적·휴지통 진행 상태에 이 섹션이 있으면)
+            # 이 있으면 그쪽이 정리하므로 건드리지 않고, 없으면 설정 시간
+            # (기본값 30분) 뒤에 중단으로 정리한다.
+            source = scan.get('source')
+            alive = False
+            if source in ('periodic', 'trash'):
+                cur_key = ('trash_current' if source == 'trash'
+                           else 'periodic_current')
+                try:
+                    raw_cur = P.ModelSetting.get(cur_key)
+                    curs = json.loads(raw_cur) if raw_cur else None
+                    if isinstance(curs, dict):
+                        curs = [curs]
+                    alive = any(isinstance(c, dict)
+                                and c.get('stage') != 'waiting'
+                                and str(c.get('section_key')) == str(key)
+                                for c in (curs or []))
+                except Exception:
+                    alive = False
+            if not alive and cls._started_over_min(scan, cls._stuck_timeout_min(scan)):
+                scan['status'] = 'interrupted'
+                scan['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                scan['error'] = '스캔이 시작되지 않은 채 중단됐습니다'
+                logger.warning(f'[현황] 스캔 시작 전 표시가 오래돼 중단으로 정리: 섹션 {key}')
+                changed = True
+                cls._dashboard_row_finish(scan.get('history_row_id'), 'failed',
+                                          '스캔이 시작되지 않은 채 중단됐습니다')
         if changed:
             cls._set_state(key, state)
         return state

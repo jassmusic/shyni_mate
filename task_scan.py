@@ -39,6 +39,12 @@ class Task:
     # 실제 값은 설정(scan_mem_yield_threshold)에서 읽는다. 기본값 2048.
     MEM_YIELD_THRESHOLD_DEFAULT = 2048
 
+    # 양보 굶김 방지 상한(초) — 디스크·메모리 양보가 이 시간 이상 전송을
+    # 막고 있으면 한 주기는 양보를 무시하고 전송한다. 2026-12-01 실측:
+    # io pressure가 임계 위에 머무는 동안 전송이 매 주기 미뤄져 시간당
+    # 32개까지 떨어졌고, 사람이 직접 양보를 꺼야 풀렸다.
+    YIELD_OVERRIDE_SEC = 1800
+
     @staticmethod
     def _io_pressure_full_avg10():
         """디스크 대기 pressure의 full avg10(%) — 읽지 못하면 None.
@@ -89,6 +95,41 @@ class Task:
                                json.dumps({'stage': stage, 'ts': time.time()}))
         except Exception:
             pass
+
+    @staticmethod
+    def _yield_block_since():
+        """양보가 전송을 막기 시작한 시각(epoch) — 없으면 None."""
+        try:
+            v = P.ModelSetting.get('scan_yield_block_since')
+            return float(v) if v else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _set_yield_block_since(value):
+        try:
+            P.ModelSetting.set('scan_yield_block_since',
+                               '' if value is None else str(value))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _yield_override_decision(since, now, blocked_now):
+        """양보 굶김 방지 판정 — (이번 주기 양보 무시 여부, 새 시작 시각).
+
+        - 막고 있지 않으면: (False, None) — 기록을 지운다
+        - 막기 시작했으면: (False, now) — 잰 시각을 남긴다
+        - 상한 미만으로 막는 중: (False, since) — 그대로 둔다
+        - 상한 이상 막는 중: (True, now) — 이번 주기는 전송하고,
+          다음 막힘부터 다시 잰다 (양보가 계속돼도 30분마다 한 주기씩은 흐른다)
+        """
+        if not blocked_now:
+            return False, None
+        if since is None:
+            return False, now
+        if now - since >= Task.YIELD_OVERRIDE_SEC:
+            return True, now
+        return False, since
 
     @staticmethod
     def _sleep_interval():
@@ -271,6 +312,20 @@ class Task:
         if mem_yield:
             logger.info(f'[Scan] 스왑 사용량이 많아 신규 전송을 한 주기 미룹니다 '
                         f'(swap 사용량={swap_used:.0f}MB >= {mem_threshold}MB)')
+        # 양보 굶김 방지 — 양보가 상한 시간 이상 전송을 막고 있으면 이번
+        # 주기는 양보를 무시한다. 막는 중이 아니면 시작 시각 기록을 지운다.
+        blocked_now = ((io_yield or mem_yield) and ready_count > 0
+                       and running < max_scan_count)
+        since = Task._yield_block_since()
+        override, new_since = Task._yield_override_decision(
+            since, time.time(), blocked_now)
+        if new_since != since:
+            Task._set_yield_block_since(new_since)
+        if override:
+            logger.warning(f'[Scan] 양보가 {Task.YIELD_OVERRIDE_SEC // 60}분 이상 이어져 '
+                           f'이번 주기는 전송합니다 (미전송 {ready_count}건)')
+            io_yield = False
+            mem_yield = False
         for item in items:
             dirty = False
             try:
