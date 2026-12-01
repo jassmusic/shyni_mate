@@ -823,17 +823,48 @@ class ShyniBackend:
                     # 다음 filecheck 주기로 미루면, 그 사이 목록 표시(종료)와
                     # 필터·개수(준비)가 어긋나는 구간이 생긴다 (2026-11-12 실측:
                     # 완료 1545·1546, 시간 초과 1507).
-                    if item.shyni_status in (ShyniBackend.TERMINAL_OK
-                                             + ShyniBackend.TERMINAL_FAIL):
-                        ShyniBackend.finalize(item)
-                        continue
-                    # 폴링으로 job이 끝나지 않은 채 남아 있으면 시간 초과 판정
-                    if not grace and ShyniBackend._fail_if_analyze_timeout(item):
-                        ShyniBackend.finalize(item)
+                    # 확정은 항목별로 격리한다 — 한 항목의 확정이 예외로
+                    # 터져도 나머지 항목의 폴링·확정이 같이 멈추지 않게.
+                    try:
+                        if item.shyni_status in (ShyniBackend.TERMINAL_OK
+                                                 + ShyniBackend.TERMINAL_FAIL):
+                            ShyniBackend.finalize(item)
+                            continue
+                        # 폴링으로 job이 끝나지 않은 채 남아 있으면 시간 초과 판정
+                        if not grace and ShyniBackend._fail_if_analyze_timeout(item):
+                            ShyniBackend.finalize(item)
+                    except Exception as e:
+                        logger.error(f'[Shyni] job 확정 실패: item={item.id} {e}')
                 ShyniBackend._poll_outage = tripped
                 F.db.session.commit()
         except Exception as e:
             logger.error(f'[Shyni] poll_running 오류: {e}')
+
+    @staticmethod
+    def finalize_waiting():
+        """종료 상태가 찍혔는데 아직 확정되지 않은 항목을 확정한다.
+
+        웹훅이 shyni_status를 종료 상태로 바꿔 둔 항목은 poll_running의
+        조회 대상(RUNNING)이 아니라, 종전에는 전송 루프가 READY를 돌며
+        finalize로 마감했다. 전송·확인을 나눈 뒤로는 확인 주기가 맡는다."""
+        try:
+            if not ShyniBackend.enabled():
+                return
+            from .model_scan import ModelScanItem
+            with F.app.app_context():
+                items = F.db.session.query(ModelScanItem).filter(
+                    ModelScanItem.status == 'READY',
+                    ModelScanItem.shyni_status.in_(
+                        ShyniBackend.TERMINAL_OK
+                        + ShyniBackend.TERMINAL_FAIL)).all()
+                for item in items:
+                    try:
+                        ShyniBackend.finalize(item)
+                    except Exception as e:
+                        logger.error(f'[Shyni] finalize_waiting 확정 실패: item={item.id} {e}')
+                F.db.session.commit()
+        except Exception as e:
+            logger.error(f'[Shyni] finalize_waiting 오류: {e}')
 
     @staticmethod
     def poll_late_completions(limit=3):

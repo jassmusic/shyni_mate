@@ -349,6 +349,22 @@ def vfs_forget(target: str, server: dict = None) -> None:
 
 
 @with_servers
+def vfs_refresh_fire(target: str, server: dict = None) -> Optional[int]:
+    """수신 스캔용 VFS 새로고침 — 걸기만 하고 기다리지 않는다 (2026-12-01).
+
+    vfs_refresh()와 달리 부모 경로를 하나씩 동기 새로고침하지도, 대상
+    job의 완료를 폴링하지도 않는다. rclone job id만 받고 바로 돌아오며,
+    파일이 마운트에 보일 때까지의 대기는 shyni의 wait가 맡는다.
+    파일 대상이면 부모 폴더를 새로고침한다. 실패하면 None."""
+    path = pathlib.Path(target)
+    if path.is_file():
+        path = path.parent
+    remote_path = update_path(path.as_posix(),
+                              {server['local']: server['remote']})
+    return vfs_refresh_async_start(server, remote_path)
+
+
+@with_servers
 def vfs_refresh(target: str, recursive: bool = False, async_: bool = False, server: dict = None) -> dict:
     remote_path = pathlib.Path(update_path(target, {server['local']: server['remote']}))
     for parent in remote_path.parents:

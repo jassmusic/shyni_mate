@@ -3,7 +3,7 @@ import time
 
 from sqlalchemy import or_
 
-from .extensions import vfs_refresh
+from .extensions import vfs_refresh_fire
 from .model_scan import ModelScanItem
 from .setup import *
 from .shyni_backend import ShyniBackend
@@ -13,24 +13,19 @@ logger = P.logger
 
 
 class Task:
-    filecheck_thread = None
+    # 수신 스캔은 전송과 확인을 나눈 두 스레드로 돈다 (2026-12-01 단순화).
+    # 종전에는 한 스레드가 전송 → 완료 확인 → 뒤처리를 직렬로 돌아서,
+    # 전송 쪽 한 항목이 오래 걸리면 끝난 항목의 완료 반영까지 같이
+    # 멈췄다 (NAS400 07:08·12:34 정체). 이제 전송이 아무리 느려도
+    # 확인 주기는 독립으로 돌아 완료 반영이 멈추지 않는다.
+    send_thread = None
+    confirm_thread = None
     watch_thread = None
-    # 파일체크 스레드 생존 감시 간격 (초) — 스레드가 죽으면 이 간격 안에
-    # 다시 시작한다. 감시 자체는 가벼운 확인만 하므로 자주 돌릴 필요가 없다
+    # 스레드 생존 감시 간격 (초) — 죽은 스레드는 이 간격 안에 다시
+    # 시작한다. 살아 있는 스레드는 느려도 건드리지 않는다: 느림의
+    # 영향이 자기 주기 안에만 머무는 구조라, 0.9.9r의 세대 교체
+    # (정체 판정 → 스레드 교체)는 걷어냈다.
     WATCH_INTERVAL = 60
-
-    # 파일체크 주기 정체 감시 — 2026-12-01 NAS400에서 파일체크 스레드가
-    # 07:08:21 주기 도중에 멈춰 요약 캐시·신규 전송이 80분간 같이 멈췄다.
-    # 스레드는 죽지 않아 기존 is_alive 감시는 못 잡았고, 걸린 지점은
-    # 외부에서 특정할 수 없었다. 주기 완료 시각과 현재 단계를 기록해 두고,
-    # 감시가 10분 넘게 완료가 없으면 세대를 올려 새 스레드로 교체한다.
-    # 옛 스레드는 풀리면 세대 검사에서 스스로 종료한다.
-    # (정상 주기는 최대 90초 + 수면 최대 300초라 완료 간격은 390초 안이다.)
-    STUCK_CYCLE_SEC = 600
-    _cycle_generation = 0
-    _last_cycle_done_ts = 0.0
-    _cycle_stage = 'idle'
-    _cycle_stage_ts = 0.0
 
     # 디스크 양보 임계값 기본값 — /proc/pressure/io의 full avg10(%)이 이 값 이상이면
     # 신규 전송을 한 주기 미룬다. FF 웹이 10초 넘게 늦어졌던 사고 때 실측이
@@ -86,73 +81,68 @@ class Task:
             return None
 
     @staticmethod
-    def _set_cycle_stage(stage):
-        """현재 주기 단계를 기록한다 — 정체 시 어느 단계에서 멈췄는지
-        화면·로그에서 바로 알 수 있게 설정에도 남긴다."""
-        Task._cycle_stage = stage
-        Task._cycle_stage_ts = time.time()
+    def _set_stage(setting_key, stage):
+        """현재 주기 단계를 기록한다 — 느려졌을 때 어느 단계인지 화면·
+        로그에서 바로 알 수 있게 설정에도 남긴다. 판정에는 쓰지 않는다."""
         try:
-            P.ModelSetting.set('scan_cycle_stage',
-                               json.dumps({'stage': stage, 'ts': Task._cycle_stage_ts}))
+            P.ModelSetting.set(setting_key,
+                               json.dumps({'stage': stage, 'ts': time.time()}))
         except Exception:
             pass
 
     @staticmethod
-    def _ensure_filecheck_thread():
-        """파일체크 스레드가 없거나 죽어 있으면 새로 만들어 시작한다.
+    def _sleep_interval():
+        """주기 수면(초) — 설정값이 비면 None이 와서 스레드가 죽으므로
+        기본값(60초)으로 채우고 최소 5초는 쉰다."""
+        try:
+            return max(P.ModelSetting.get_int(f"{name}_filecheck_thread_interval") or 60, 5)
+        except Exception:
+            return 60
+
+    @staticmethod
+    def _sleep_sliced(seconds):
+        for _ in range(int(seconds)):
+            time.sleep(1)
+
+    @staticmethod
+    def _ensure_threads():
+        """전송·확인 스레드가 없거나 죽어 있으면 새로 만들어 시작한다.
 
         죽은 스레드 객체는 start()로 다시 살릴 수 없어, None 검사만으로는
-        재시작이 안 된다 — is_alive()까지 확인해 새로 만든다.
-        스레드에는 현재 세대를 넘겨, 감시가 세대를 올려 교체한 옛 스레드가
-        풀려도 다시 일하지 않고 스스로 종료하게 한다."""
-        if Task.filecheck_thread is None or not Task.filecheck_thread.is_alive():
-            Task.filecheck_thread = threading.Thread(target=Task.filecheck_thread_function,
-                                                     args=(Task._cycle_generation,))
-            Task.filecheck_thread.daemon = True
-            Task.filecheck_thread.start()
-            # 첫 주기가 끝날 때까지의 유예 시간이다.
-            Task._last_cycle_done_ts = time.time()
-            P.logger.info("SHYNI SCAN 대기")
+        재시작이 안 된다 — is_alive()까지 확인해 새로 만든다."""
+        if Task.send_thread is None or not Task.send_thread.is_alive():
+            Task.send_thread = threading.Thread(
+                target=Task.send_thread_function, args=())
+            Task.send_thread.daemon = True
+            Task.send_thread.start()
+            P.logger.info("SHYNI SCAN 전송 시작")
+        if Task.confirm_thread is None or not Task.confirm_thread.is_alive():
+            Task.confirm_thread = threading.Thread(
+                target=Task.confirm_thread_function, args=())
+            Task.confirm_thread.daemon = True
+            Task.confirm_thread.start()
+            P.logger.info("SHYNI SCAN 확인 시작")
 
     @staticmethod
     def watch_function():
-        """파일체크 스레드 생존 감시 — 주기마다 살아 있는지 확인하고,
-        죽어 있으면 다시 시작한다. 감시 루프 자체는 예외가 나도 멈추지 않는다.
-
-        죽은 경우뿐 아니라, 살아는 있지만 주기 완료가 STUCK_CYCLE_SEC을
-        넘긴 정체도 감지해 세대를 올려 새 스레드로 교체한다 (2026-12-01
-        NAS400 실측 — 스레드는 살아 있고 주기만 80분간 멈춤)."""
+        """전송·확인 스레드 생존 감시 — 죽어 있으면 다시 시작한다.
+        살아 있는 스레드는 느려도 건드리지 않는다 (영향이 자기 주기
+        안에만 머무는 구조). 감시 루프 자체는 예외가 나도 멈추지 않는다."""
         while True:
             time.sleep(Task.WATCH_INTERVAL)
             try:
-                thread = Task.filecheck_thread
-                was_alive = thread is not None and thread.is_alive()
-                if not was_alive:
-                    logger.warning('[Scan] 파일체크 스레드가 멈춘 것을 감지했습니다 — 다시 시작합니다')
-                Task._ensure_filecheck_thread()
-                # 막 시작한 스레드에는 정체 판정을 건너뛴다 — 첫 주기가
-                # 끝나기도 전에 교체하는 것을 막기 위함이다.
-                if was_alive:
-                    done_ts = Task._last_cycle_done_ts
-                    if done_ts > 0 and time.time() - done_ts > Task.STUCK_CYCLE_SEC:
-                        logger.warning(
-                            f"[Scan] 파일체크 주기가 {Task.STUCK_CYCLE_SEC}초 넘게 완료되지 않았습니다 "
-                            f"(마지막 완료 {int(time.time() - done_ts)}초 전, 단계={Task._cycle_stage}) — 새 스레드로 교체합니다")
-                        Task._cycle_generation += 1
-                        Task.filecheck_thread = threading.Thread(
-                            target=Task.filecheck_thread_function,
-                            args=(Task._cycle_generation,))
-                        Task.filecheck_thread.daemon = True
-                        Task.filecheck_thread.start()
-                        # 새 스레드의 첫 주기가 끝날 때까지의 유예 시간이다.
-                        Task._last_cycle_done_ts = time.time()
+                for label, thread in (('전송', Task.send_thread),
+                                      ('확인', Task.confirm_thread)):
+                    if thread is None or not thread.is_alive():
+                        logger.warning(f'[Scan] {label} 스레드가 멈춘 것을 감지했습니다 — 다시 시작합니다')
+                Task._ensure_threads()
             except Exception as e:
-                logger.error(f'[Scan] 파일체크 스레드 감시 오류: {e}')
+                logger.error(f'[Scan] 스캔 스레드 감시 오류: {e}')
 
     @F.celery.task
     def start():
         ModelScanItem.set_status_incompleted_to_ready()
-        Task._ensure_filecheck_thread()
+        Task._ensure_threads()
         if Task.watch_thread is None or not Task.watch_thread.is_alive():
             Task.watch_thread = threading.Thread(target=Task.watch_function, args=())
             Task.watch_thread.daemon = True
@@ -244,194 +234,171 @@ class Task:
             logger.error(f'[Scan] 진행현황 캐시 저장 실패: {e}')
 
     @staticmethod
-    def filecheck_thread_function(gen=0):
-        # 빈 큐가 이어진 횟수 — 수면 구간에서 주기를 늘리는 데 쓴다.
-        empty_streak = 0
-        while True:
-            # 세대가 바뀌면 이 스레드는 교체된 옛 스레드다 — 전송을 하지 않고
-            # 스스로 종료한다. 주기 도중 풀려도 전송 루프 안의 검사에서
-            # 멈추고, 여기까지 와서도 종료한다.
-            if gen != Task._cycle_generation:
-                logger.info('[Scan] 파일체크 스레드 세대 변경 — 종료합니다')
-                return
-            cycle_started = time.time()
-            cycle_idle = False
+    def send_cycle():
+        """전송 한 주기 — READY 항목을 게이트 판정 후 shyni로 보내기만 한다.
+
+        확정·폴링은 확인 주기(confirm_cycle)가 맡는다. 이미 전송된 항목은
+        건드리지 않는다. 한가한 주기였으면 True를 돌려준다 (수면 연장용)."""
+        cycle_started = time.time()
+        Task._set_stage('scan_send_stage', 'dispatch')
+        # READY 건수를 먼저 센다 — 0건이면 전건 로딩(ORM 객체 생성)을
+        # 건너뛴다.
+        ready_count = ModelScanItem.count_by_status('READY')
+        items = (ModelScanItem.get_list_by_status('READY')
+                 if ready_count > 0 else [])
+        max_scan_count = max(P.ModelSetting.get_int('scan_max_scan_count') or 2, 1)
+        running = Task.running_shyni_count()
+        assembling = Task.assembling_shyni_count()
+        # 정말 한가한 주기인지 — 실행 중 항목이 있으면 확인 주기가
+        # 늦어지면 안 되므로, READY도 실행 중도 없을 때만 한가한 것으로
+        # 본다 (수면 연장은 전송 스레드만 — 확인 주기는 늘리지 않는다).
+        cycle_idle = (ready_count == 0 and running == 0
+                      and assembling == 0)
+        pending_groups = Task.running_probe_groups()
+        # 디스크 양보 판단은 주기당 한 번만 한다 — 켜져 있을 때만 읽는다
+        io_pressure = (Task._io_pressure_full_avg10()
+                       if P.ModelSetting.get_bool('scan_io_yield_use') else None)
+        io_threshold = P.ModelSetting.get_int('scan_io_yield_threshold') or Task.IO_YIELD_THRESHOLD_DEFAULT
+        io_yield = io_pressure is not None and io_pressure >= io_threshold
+        if io_yield:
+            logger.info(f'[Scan] 디스크 대기가 높아 신규 전송을 한 주기 미룹니다 '
+                        f'(io pressure full avg10={io_pressure:.0f}% >= {io_threshold:.0f}%)')
+        # 메모리 양보 판단도 주기당 한 번만 한다 — 켜져 있을 때만 읽는다
+        swap_used = (Task._swap_used_mb()
+                     if P.ModelSetting.get_bool('scan_mem_yield_use') else None)
+        mem_threshold = P.ModelSetting.get_int('scan_mem_yield_threshold') or Task.MEM_YIELD_THRESHOLD_DEFAULT
+        mem_yield = swap_used is not None and swap_used >= mem_threshold
+        if mem_yield:
+            logger.info(f'[Scan] 스왑 사용량이 많아 신규 전송을 한 주기 미룹니다 '
+                        f'(swap 사용량={swap_used:.0f}MB >= {mem_threshold}MB)')
+        for item in items:
+            dirty = False
             try:
-                Task._set_cycle_stage('dispatch')
-                Task.save_summary_cache()
-                # READY 건수를 먼저 센다 — 0건이면 전건 로딩(ORM 객체 생성)을
-                # 건너뛴다. 실행 중 항목의 확정 폴링은 이 아래에서 그대로
-                # 이어지므로, 빈 큐 최적화가 확정 판정을 바꾸지 않는다.
-                ready_count = ModelScanItem.count_by_status('READY')
-                items = (ModelScanItem.get_list_by_status('READY')
-                         if ready_count > 0 else [])
-                max_scan_count = max(P.ModelSetting.get_int('scan_max_scan_count') or 2, 1)
-                running = Task.running_shyni_count()
-                assembling = Task.assembling_shyni_count()
-                # 정말 한가한 주기인지 — 실행 중 항목이 있으면 확정 폴링이
-                # 늦어지면 안 되므로, READY도 실행 중도 없을 때만 한가한
-                # 것으로 보고 수면 주기를 늘린다.
-                cycle_idle = (ready_count == 0 and running == 0
-                              and assembling == 0)
-                pending_groups = Task.running_probe_groups()
-                # 디스크 양보 판단은 주기당 한 번만 한다 — 켜져 있을 때만 읽는다
-                io_pressure = (Task._io_pressure_full_avg10()
-                               if P.ModelSetting.get_bool('scan_io_yield_use') else None)
-                io_threshold = P.ModelSetting.get_int('scan_io_yield_threshold') or Task.IO_YIELD_THRESHOLD_DEFAULT
-                io_yield = io_pressure is not None and io_pressure >= io_threshold
-                if io_yield:
-                    logger.info(f'[Scan] 디스크 대기가 높아 신규 전송을 한 주기 미룹니다 '
-                                f'(io pressure full avg10={io_pressure:.0f}% >= {io_threshold:.0f}%)')
-                # 메모리 양보 판단도 주기당 한 번만 한다 — 켜져 있을 때만 읽는다
-                swap_used = (Task._swap_used_mb()
-                             if P.ModelSetting.get_bool('scan_mem_yield_use') else None)
-                mem_threshold = P.ModelSetting.get_int('scan_mem_yield_threshold') or Task.MEM_YIELD_THRESHOLD_DEFAULT
-                mem_yield = swap_used is not None and swap_used >= mem_threshold
-                if mem_yield:
-                    logger.info(f'[Scan] 스왑 사용량이 많아 신규 전송을 한 주기 미룹니다 '
-                                f'(swap 사용량={swap_used:.0f}MB >= {mem_threshold}MB)')
-                for item in items:
-                    # 교체된 옛 스레드는 더 이상 전송하지 않는다.
-                    if gen != Task._cycle_generation:
-                        break
-                    dirty = False
+                group = None
+                continuation = False
+                if item.shyni_status:
+                    # 이미 전송된 항목 — 확인 주기가 job 상태를 갱신하면 확정한다
+                    continue
+                if item.mode not in ('ADD', 'REFRESH', 'REMOVE_FILE', 'REMOVE_FOLDER'):
+                    continue
+                # 보류 항목은 연동을 켜도 자동 처리하지 않는다 — 보류 해제가 있어야
+                # 다시 흐른다 (단, 리셋한 항목은 현행대로 바로 전송한다).
+                if getattr(item, 'held', None) and not getattr(item, 'reset_done', None):
+                    continue
+                # Shyni 연동 사용이 꺼져 있으면 shyni로만 보내지 않는다 (단, 리셋한 항목은 전송한다).
+                # 보류될 항목은 아래에서 VFS 새로고침보다 먼저 확정하므로,
+                # VFS 새로고침(scan_use_vfs_refresh)은 실제로 전송할 항목만 탄다.
+                hold_send = not P.ModelSetting.get_bool('scan_shyni_use') and not getattr(item, 'reset_done', None)
+                if not hold_send and running >= max_scan_count:
+                    # 동시 스캔 수 제한 — 항목별 직렬 처리.
+                    # 단, 실행 중인 스캔과 같은 probe 그룹의 이어지는 ffprobe 데이터은 예외로 통과시킨다.
+                    # 데이터는 shyni에서 하나의 job으로 합쳐져 동시 스캔이 늘어나는 게 아니고,
+                    # 막으면 probe 조립이 마감(30분)까지 멈추는 상호 대기가 된다.
+                    if item.mode == 'ADD' and any(v > 0 for v in pending_groups.values()):
+                        group = ShyniBackend.probe_group(item)
+                    continuation = bool(group) and pending_groups.get(group['id'], 0) > 0
+                    if not continuation:
+                        continue
+                # 디스크 양보 — 대기가 높으면 신규 전송만 한 주기 미룬다.
+                # 게이트 대기와 마찬가지로 파일체크 횟수는 올리지 않고,
+                # 이미 전송된 항목의 확정과 probe 이어지는 데이터는 막지 않는다.
+                if io_yield and not hold_send and not continuation:
+                    continue
+                # 메모리 양보 — 스왑 사용량이 많으면 신규 전송만 한 주기 미룬다.
+                # 디스크 양보와 독립으로 동작하며, 같은 방식으로 확정과
+                # probe 이어지는 데이터는 막지 않는다.
+                if mem_yield and not hold_send and not continuation:
+                    continue
+                # 여기서부터 항목이 실제로 바뀌므로 이번 주기 끝에 저장한다.
+                # 게이트·보류로 건너뛴 항목까지 매주기 전부 저장하면 쓰기
+                # 잠금이 상시 걸려 웹 화면 조회가 함께 멈춘다 (2026-11-11).
+                dirty = True
+                # 여기까지 통과한 항목만 이번 주기에 실제로 파일을 확인한다.
+                # 파일체크는 항목당 한 번만 한다 (사용자 확정 규칙): 보류·게이트
+                # 대기로 건너뛴 주기는 세지 않고, 이미 한 번 체크한 항목은 어떤
+                # 이유로 다시 진입해도 횟수를 올리지 않는다 — filecheck_count는
+                # 1에서 멈춘다. 전송된 항목의 job 확정 확인(probe 조립 대기의
+                # 데이터 수신 확인 포함)은 확인 주기가 매 주기 그대로 수행한다.
+                if not item.filecheck_count:
+                    item.filecheck_count = 1
+                if item.filecheck_time is None:
+                    item.filecheck_time = datetime.now()
+                if hold_send:
+                    # 연동이 꺼진 동안 쌓인 항목은 보류로 확정한다 — 나중에 켜도
+                    # 자동 처리되지 않고, 보류 해제를 해야 처리가 시작된다.
+                    # 보류될 항목은 VFS 새로고침도 하지 않는다 — 새로고침은
+                    # 실제로 전송할 항목만 한다 (2026-11-30 설계 수정: 기존에는
+                    # 새로고침을 먼저 해서 보류 항목마다 헛된 새로고침이 돌았다).
+                    if not getattr(item, 'held', None):
+                        item.held = True
+                        logger.info(f'[Scan] 보류 확정 (Shyni 연동 꺼짐): item={item.id} {item.target}')
+                    continue
+                if item.mode == 'ADD' and P.ModelSetting.get_bool('scan_use_vfs_refresh') and not item.vfs_done:
+                    # VFS 새로고침은 걸기만 하고 기다리지 않는다 (2026-12-01
+                    # 단순화). 종전에는 부모 경로 동기 새로고침 + 대상 job
+                    # 완료 폴링까지 전송 앞단에서 기다려, 한 항목의 대기가
+                    # 큐 전체와 완료 반영을 같이 멈췄다. 파일이 마운트에
+                    # 보일 때까지의 대기는 shyni의 wait(파일 대기 시간)가
+                    # 맡는다. 걸기에 실패해도 전송은 진행한다.
                     try:
-                        group = None
-                        continuation = False
-                        if item.shyni_status:
-                            # 이미 전송된 항목 — poll_running이 job 상태를 갱신하면 확정한다
-                            ShyniBackend.finalize(item)
-                            continue
-                        if item.mode not in ('ADD', 'REFRESH', 'REMOVE_FILE', 'REMOVE_FOLDER'):
-                            continue
-                        # 보류 항목은 연동을 켜도 자동 처리하지 않는다 — 보류 해제가 있어야
-                        # 다시 흐른다 (단, 리셋한 항목은 현행대로 바로 전송한다).
-                        if getattr(item, 'held', None) and not getattr(item, 'reset_done', None):
-                            continue
-                        # Shyni 연동 사용이 꺼져 있으면 shyni로만 보내지 않는다 (단, 리셋한 항목은 전송한다).
-                        # 보류될 항목은 아래에서 VFS 새로고침보다 먼저 확정하므로,
-                        # VFS 새로고침(scan_use_vfs_refresh)은 실제로 전송할 항목만 탄다.
-                        hold_send = not P.ModelSetting.get_bool('scan_shyni_use') and not getattr(item, 'reset_done', None)
-                        if not hold_send and running >= max_scan_count:
-                            # 동시 스캔 수 제한 — 항목별 직렬 처리.
-                            # VFS 새로고침 → 스캔 전송 → 결과 확인이 끝나야 다음 항목을 시작한다.
-                            # 단, 실행 중인 스캔과 같은 probe 그룹의 이어지는 ffprobe 데이터은 예외로 통과시킨다.
-                            # 데이터는 shyni에서 하나의 job으로 합쳐져 동시 스캔이 늘어나는 게 아니고,
-                            # 막으면 probe 조립이 마감(30분)까지 멈추는 상호 대기가 된다.
-                            if item.mode == 'ADD' and any(v > 0 for v in pending_groups.values()):
-                                group = ShyniBackend.probe_group(item)
-                            continuation = bool(group) and pending_groups.get(group['id'], 0) > 0
-                            if not continuation:
-                                continue
-                        # 디스크 양보 — 대기가 높으면 신규 전송만 한 주기 미룬다.
-                        # 게이트 대기와 마찬가지로 파일체크 횟수는 올리지 않고,
-                        # 이미 전송된 항목의 확정과 probe 이어지는 데이터는 막지 않는다.
-                        if io_yield and not hold_send and not continuation:
-                            continue
-                        # 메모리 양보 — 스왑 사용량이 많으면 신규 전송만 한 주기 미룬다.
-                        # 디스크 양보와 독립으로 동작하며, 같은 방식으로 확정과
-                        # probe 이어지는 데이터는 막지 않는다.
-                        if mem_yield and not hold_send and not continuation:
-                            continue
-                        # 여기서부터 항목이 실제로 바뀌므로 이번 주기 끝에 저장한다.
-                        # 게이트·보류로 건너뛴 항목까지 매주기 전부 저장하면 쓰기
-                        # 잠금이 상시 걸려 웹 화면 조회가 함께 멈춘다 (2026-11-11).
-                        dirty = True
-                        # 여기까지 통과한 항목만 이번 주기에 실제로 파일을 확인한다.
-                        # 파일체크는 항목당 한 번만 한다 (사용자 확정 규칙): 보류·게이트
-                        # 대기로 건너뛴 주기는 세지 않고, 이미 한 번 체크한 항목은 어떤
-                        # 이유로 다시 진입해도 횟수를 올리지 않는다 — filecheck_count는
-                        # 1에서 멈춘다. 전송된 항목의 job 확정 확인(probe 조립 대기의
-                        # 데이터 수신 확인 포함)은 poll_running이 매 주기 그대로 수행한다.
-                        if not item.filecheck_count:
-                            item.filecheck_count = 1
-                        if item.filecheck_time is None:
-                            item.filecheck_time = datetime.now()
-                        if hold_send:
-                            # 연동이 꺼진 동안 쌓인 항목은 보류로 확정한다 — 나중에 켜도
-                            # 자동 처리되지 않고, 보류 해제를 해야 처리가 시작된다.
-                            # 보류될 항목은 VFS 새로고침도 하지 않는다 — 새로고침은
-                            # 실제로 전송할 항목만 한다 (2026-11-30 설계 수정: 기존에는
-                            # 새로고침을 먼저 해서 보류 항목마다 헛된 새로고침이 돌았다).
-                            if not getattr(item, 'held', None):
-                                item.held = True
-                                logger.info(f'[Scan] 보류 확정 (Shyni 연동 꺼짐): item={item.id} {item.target}')
-                            continue
-                        if item.mode == 'ADD' and P.ModelSetting.get_bool('scan_use_vfs_refresh') and not item.vfs_done:
-                            try:
-                                # VFS 비동기 사용(스캔 설정, 기본 켜짐) — 설정이
-                                # 없으면 켜짐으로 본다.
-                                _async_v = P.ModelSetting.get('scan_vfs_use_async')
-                                vfs_ret = vfs_refresh(
-                                    item.target, recursive=True,
-                                    async_=(_async_v is None
-                                            or str(_async_v).lower() == 'true'))
-                                values = (vfs_ret.get('result') or {}).values() if isinstance(vfs_ret, dict) else []
-                                if any(str(v).lower() == 'ok' for v in values):
-                                    item.vfs_done = True
-                                    item.vfs_done_time = datetime.now()
-                                    logger.info(f'[Scan] VFS 새로고침 완료: item={item.id} {item.target}')
-                            except Exception as e:
-                                logger.error(f'vfs_refresh 실패: {item.target} {e}')
-                        if continuation:
-                            logger.info(f'[Scan] probe 그룹 이어지는 ffprobe 데이터 — 게이트 예외 전송: item={item.id} '
-                                        f'index={group.get("index")}/{group.get("parts")}')
-                        if item.mode == 'REFRESH':
-                            ShyniBackend.request_refresh(item)
+                        job_id = vfs_refresh_fire(item.target)
+                        if job_id is not None:
+                            item.vfs_done = True
+                            item.vfs_done_time = datetime.now()
+                            logger.info(f'[Scan] VFS 새로고침 시작: item={item.id} job={job_id} {item.target}')
                         else:
-                            ShyniBackend.request_scan(item)
-                        if item.shyni_status == 'RUNNING':
-                            if group is None and item.mode == 'ADD':
-                                group = ShyniBackend.probe_group(item)
-                            if group:
-                                if continuation:
-                                    pending_groups[group['id']] -= 1
-                                else:
-                                    pending_groups[group['id']] = max(int(group.get('parts') or 1) - 1, 0)
-                            # 이어지는 ffprobe 데이터은 기존 job에 합쳐지므로 동시 스캔 수에 세지 않는다
-                            if not continuation:
-                                running += 1
-                                if assembling:
-                                    logger.info(f'[Scan] ffprobe 대기 중 예외로 다음 스캔 전송: item={item.id} '
-                                                f'(조립 대기 {assembling}건은 동시 스캔 수에서 제외)')
-                        ShyniBackend.finalize(item)
+                            logger.warning(f'[Scan] VFS 새로고침 시작 실패 — 전송은 계속합니다: item={item.id} {item.target}')
                     except Exception as e:
-                        logger.error(f"Exception:{str(e)}")
-                        logger.error(traceback.format_exc())
-                    finally:
-                        if dirty:
-                            item.save()
-                # 전송까지 끝난 시점의 숫자를 먼저 캐시에 남긴다 — 폴링이 긴
-                # 주기에도 진행현황 캐시가 이 시점보다 오래되지 않게 하기 위함
-                Task.save_summary_cache()
-                # 샤이니 job 상태 확정 — 주기당 1회 폴링
-                Task._set_cycle_stage('poll_running')
-                ShyniBackend.poll_running()
-                Task.save_summary_cache()
-                # 분석시간 초과로 실패 표시한 항목의 뒤늦은 종료 확인 (주기당 소수만)
-                Task._set_cycle_stage('poll_late')
-                ShyniBackend.poll_late_completions()
-                # 완료됐는데 앨범 정보가 없는 기존 항목의 메타 정보 갱신 (주기당 소수만)
-                Task._set_cycle_stage('backfill')
-                ShyniBackend.backfill_meta_notes()
-                Task.save_summary_cache()
-                Task._set_cycle_stage('idle')
-                Task._last_cycle_done_ts = time.time()
-                cycle_sec = time.time() - cycle_started
-                if cycle_sec > 90:
-                    # 주기가 비정상적으로 길면 다음 정체 때 위치를 가늠할 수 있게 남긴다
-                    logger.warning(f'[Scan] 파일체크 주기 장기 실행: {cycle_sec:.0f}초')
+                        logger.error(f'vfs_refresh 시작 실패 — 전송은 계속합니다: {item.target} {e}')
+                if continuation:
+                    logger.info(f'[Scan] probe 그룹 이어지는 ffprobe 데이터 — 게이트 예외 전송: item={item.id} '
+                                f'index={group.get("index")}/{group.get("parts")}')
+                if item.mode == 'REFRESH':
+                    ShyniBackend.request_refresh(item)
+                else:
+                    ShyniBackend.request_scan(item)
+                if item.shyni_status == 'RUNNING':
+                    if group is None and item.mode == 'ADD':
+                        group = ShyniBackend.probe_group(item)
+                    if group:
+                        if continuation:
+                            pending_groups[group['id']] -= 1
+                        else:
+                            pending_groups[group['id']] = max(int(group.get('parts') or 1) - 1, 0)
+                    # 이어지는 ffprobe 데이터은 기존 job에 합쳐지므로 동시 스캔 수에 세지 않는다
+                    if not continuation:
+                        running += 1
+                        if assembling:
+                            logger.info(f'[Scan] ffprobe 대기 중 예외로 다음 스캔 전송: item={item.id} '
+                                        f'(조립 대기 {assembling}건은 동시 스캔 수에서 제외)')
+                ShyniBackend.finalize(item)
             except Exception as e:
                 logger.error(f"Exception:{str(e)}")
                 logger.error(traceback.format_exc())
-            # 수면 구간 — 설정값이 비면 None이 와서 스레드가 죽으므로,
-            # try 안에서 기본값(60초)으로 채우고 최소 5초는 쉰다.
-            # 주기 작업에서 예외가 나도 수면은 건너뛰지 않는다
-            # (건너뛰면 주기가 쉴 새 없이 돌아 부하가 된다)
+            finally:
+                if dirty:
+                    item.save()
+        Task._set_stage('scan_send_stage', 'idle')
+        cycle_sec = time.time() - cycle_started
+        if cycle_sec > 90:
+            # 주기가 비정상적으로 길면 다음 정체 때 위치를 가늠할 수 있게 남긴다
+            logger.warning(f'[Scan] 전송 주기 장기 실행: {cycle_sec:.0f}초')
+        return cycle_idle
+
+    @staticmethod
+    def send_thread_function():
+        # 빈 큐가 이어진 횟수 — 수면 구간에서 주기를 늘리는 데 쓴다.
+        empty_streak = 0
+        while True:
+            cycle_idle = False
             try:
-                interval = max(P.ModelSetting.get_int(f"{name}_filecheck_thread_interval") or 60, 5)
-            except Exception:
-                interval = 60
+                cycle_idle = Task.send_cycle()
+            except Exception as e:
+                logger.error(f"Exception:{str(e)}")
+                logger.error(traceback.format_exc())
+            # 수면 구간 — 주기 작업에서 예외가 나도 수면은 건너뛰지 않는다
+            # (건너뛰면 주기가 쉴 새 없이 돌아 부하가 된다)
+            interval = Task._sleep_interval()
             # 빈 큐 완화 — 한가한 주기가 이어지면 수면을 기본 주기의
             # 배수로 늘려 최대 5분까지만 쉰다. 처리할 항목이나 실행 중
             # 항목이 보이면 다음 수면부터 바로 기본 주기로 돌아온다.
@@ -441,5 +408,44 @@ class Task:
                 empty_streak = 0
             if empty_streak > 0 and interval < 300:
                 interval = min(interval * (empty_streak + 1), 300)
-            for i in range(interval):
-                time.sleep(1)
+            Task._sleep_sliced(interval)
+
+    @staticmethod
+    def confirm_cycle():
+        """확인 한 주기 — 끝난 항목을 확정하고 진행현황 캐시를 갱신한다.
+
+        전송 주기와 독립으로 돌아, 전송이 아무리 느려도 완료 반영이
+        멈추지 않는다."""
+        cycle_started = time.time()
+        # 종료 상태가 찍혔는데 확정되지 않은 항목부터 마감한다 — 웹훅이
+        # shyni_status를 종료 상태로 바꿔 둔 항목은 poll_running의 조회
+        # 대상(RUNNING)이 아니라, 종전에는 전송 루프가 READY를 돌며
+        # finalize로 마감했다. 확인 주기가 그 역할을 맡는다.
+        Task._set_stage('scan_cycle_stage', 'finalize_waiting')
+        ShyniBackend.finalize_waiting()
+        # 샤이니 job 상태 확정 — 주기당 1회 폴링
+        Task._set_stage('scan_cycle_stage', 'poll_running')
+        ShyniBackend.poll_running()
+        # 분석시간 초과로 실패 표시한 항목의 뒤늦은 종료 확인 (주기당 소수만)
+        Task._set_stage('scan_cycle_stage', 'poll_late')
+        ShyniBackend.poll_late_completions()
+        # 완료됐는데 앨범 정보가 없는 기존 항목의 메타 정보 갱신 (주기당 소수만)
+        Task._set_stage('scan_cycle_stage', 'backfill')
+        ShyniBackend.backfill_meta_notes()
+        Task.save_summary_cache()
+        Task._set_stage('scan_cycle_stage', 'idle')
+        cycle_sec = time.time() - cycle_started
+        if cycle_sec > 90:
+            logger.warning(f'[Scan] 확인 주기 장기 실행: {cycle_sec:.0f}초')
+
+    @staticmethod
+    def confirm_thread_function():
+        while True:
+            try:
+                Task.confirm_cycle()
+            except Exception as e:
+                logger.error(f"Exception:{str(e)}")
+                logger.error(traceback.format_exc())
+            # 확인 주기의 수면은 늘리지 않는다 — 완료 반영이 늦어지면
+            # 안 되기 때문이다. 예외가 나도 수면은 건너뛰지 않는다.
+            Task._sleep_sliced(Task._sleep_interval())

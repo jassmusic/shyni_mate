@@ -100,11 +100,21 @@ def db_ready():
     return bool(ok) and ok == params_fingerprint(params)
 
 
-def connect(params=None, timeout=5):
+def connect(params=None, timeout=5, statement_timeout=None):
     import psycopg2
     params = params or db_params()
     if params is None:
         raise ValueError('DB 접속 정보가 부족합니다.')
+    if statement_timeout:
+        # 쿼리 실행 상한(ms) — connect_timeout은 접속만 지킨다. 이게 없으면
+        # 서버·릴레이가 응답을 멈췄을 때 쿼리가 무한정 대기해, 호출한
+        # 스레드까지 같이 멈춘다 (2026-12-01 NAS400: finalize 안의
+        # metadata_info 조회가 매달려 완료 확정이 전부 정지).
+        params = dict(params)
+        options = f'-c statement_timeout={int(statement_timeout)}'
+        if params.get('options'):
+            options = f"{params['options']} {options}"
+        params['options'] = options
     return psycopg2.connect(connect_timeout=timeout, **params)
 
 
@@ -633,7 +643,9 @@ def metadata_info(metadata_id):
     - 가수(8): 가수 정보 + 앨범·트랙 수
     - 트랙(10): 소속 앨범 정보로 바꿔서 반환 (track_title에 원래 트랙 제목)
     """
-    conn = connect()
+    # 완료 확정(finalize) 경로에서도 불리는 조회라 실행 상한이 반드시
+    # 있어야 한다 — id 단건 조회라 15초면 충분하다.
+    conn = connect(statement_timeout=15000)
     try:
         cur = conn.cursor()
         cur.execute('SELECT metadata_type, parent_id, title, year, summary, thumb_url '
