@@ -412,16 +412,20 @@ class ShyniBackend:
         return False
 
     @staticmethod
-    def _enrich_by_path(db_item):
+    def _enrich_by_path(db_item, timeout_cap=None):
         """ADD 완료 후 경로로 메타데이터를 찾아 앨범 정보를 채운다.
         포함 폴더로 조회가 안 되면 상위 폴더를 확인해 하위 폴더(CD1 등) 대상인지
-        구분해 기록한다 — 목록에 '메타 정보 없음'의 이유가 표시된다."""
+        구분해 기록한다 — 목록에 '메타 정보 없음'의 이유가 표시된다.
+        timeout_cap을 주면 조회 제한을 그 값으로 줄인다 — 공유 루프(백필) 안에서
+        부를 때 한 항목의 느린 조회가 뒤 항목을 붙잡지 않게 하기 위해서다."""
         try:
             url, token = ShyniBackend.get_config()
             if not url or not token:
                 return
             headers = {'X-Plex-Token': token, 'Accept': 'application/json'}
             timeout = max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10)
+            if timeout_cap:
+                timeout = min(timeout, timeout_cap)
             path = ShyniBackend._refresh_path(db_item.target)
             section = ShyniBackend._section_of(db_item)
             res = requests.get(f'{url}/compat/metadata_by_path',
@@ -559,11 +563,13 @@ class ShyniBackend:
     @staticmethod
     def _refresh_metadata(url, headers, db_item, shyni_path):
         """찾은 항목만 refresh. 404는 호출자가 등록 대기/부분 스캔으로 처리한다."""
+        # 폴링 루프 안에서 도는 확인 조회라 20초에서 끊고 다음 항목으로
+        # 넘어간다 — 느린 조회 하나가 폴링 전체를 붙잡지 않게 (원칙).
         res = requests.get(f'{url}/compat/metadata_by_path',
                            params=ShyniBackend._by_path_params(
                                shyni_path, ShyniBackend._section_of(db_item)),
                            headers=headers,
-                           timeout=max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10))
+                           timeout=min(max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10), 20))
         if res.status_code == 404:
             return False
         res.raise_for_status()
@@ -982,7 +988,7 @@ class ShyniBackend:
                     item = F.db.session.query(ModelScanItem).get(iid)
                     if item is None:
                         continue
-                    ShyniBackend._enrich_by_path(item)
+                    ShyniBackend._enrich_by_path(item, timeout_cap=20)
                     # 조회 자체가 실패해 표시가 안 남은 항목도 이번 확인으로 종결한다
                     # (이유가 확인 안 된 일반 표시로 남는다)
                     meta = item.meta_info or []
