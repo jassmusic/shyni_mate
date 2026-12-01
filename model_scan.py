@@ -180,8 +180,12 @@ class ModelScanItem(ModelBase):
 
         동시 스캔 수 게이트 제외(task_scan.running_shyni_count)와 스캔 목록의
         '분석중' 표시 분류가 이 조건 하나를 공유한다 (기준이 갈라지지 않게).
-        기준 시각은 shyni job의 실제 시작(shyni_started_at), 기록이 없으면
-        mate가 전송한 시각(process_start_time)이다.
+        기준 시각은 shyni job의 실제 시작(shyni_started_at)뿐이다 — 전송만
+        되고 시작 기록이 없는 항목은 shyni 큐에서 대기 중일 뿐이라 아무리
+        오래돼도 해당하지 않는다. 종전에는 시작 기록이 없으면 전송 시각으로
+        대체했는데, 그러면 시작도 안 한 항목이 '분석중'으로 표시되고 게이트
+        에서도 빠져서, 동시 스캔 수를 넘겨 계속 전송하는 일이 생겼다
+        (2026-12-01 NAS400 실측 — 실행 중 14개인데 분석중 14·진행중 0).
         REFRESH 등록 대기(refresh-scan:)는 이 조건에서 제외한다 — 등록 스캔이
         도는 구간을 포함하므로 동시 스캔 수에서는 계속 센다. 설정이 0이면
         어떤 항목도 해당하지 않는다."""
@@ -192,11 +196,8 @@ class ModelScanItem(ModelBase):
         if wait_min <= 0:
             return false()
         cutoff = now - timedelta(minutes=wait_min)
-        started = or_(
-            and_(cls.shyni_started_at.isnot(None), cls.shyni_started_at <= cutoff),
-            and_(cls.shyni_started_at.is_(None),
-                 cls.process_start_time.isnot(None),
-                 cls.process_start_time <= cutoff))
+        started = and_(cls.shyni_started_at.isnot(None),
+                       cls.shyni_started_at <= cutoff)
         not_refresh_wait = or_(cls.shyni_job_id.is_(None),
                                 not_(cls.shyni_job_id.like('refresh-scan:%')))
         return and_(started, not_refresh_wait)
@@ -239,8 +240,9 @@ class ModelScanItem(ModelBase):
             return False
         if str(item.shyni_job_id or '').startswith('refresh-scan:'):
             return False
-        started = (item.shyni_started_at if item.shyni_started_at is not None
-                   else item.process_start_time)
+        # 기준은 analyze_overdue_condition과 같이 실제 시작 기록뿐이다 —
+        # 시작 기록이 없으면 전송이 아무리 오래됐어도 분석중이 아니다.
+        started = item.shyni_started_at
         if started is None:
             return False
         return started <= now - timedelta(minutes=wait_min)
