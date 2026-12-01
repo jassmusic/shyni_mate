@@ -213,6 +213,40 @@ class ShyniBackend:
             logger.warning(f'[Shyni] {tag} 실패 — 다음 주기에 다시 시도 ({count}/5): item={db_item.id} {reason} ({e})')
 
     @staticmethod
+    def _probe_in_library(db_item, section_id):
+        """리셋 항목 전송 전 반영 여부 확인 — 릴레이 DB 직접 조회가 기본.
+
+        compat metadata_by_path는 shyni DB를 치는 조회라 디스크가 붐빌 때
+        분 단위로 매달려 전송 주기 전체를 붙잡은 전례가 있다 (2026-12-01
+        NAS 485번). DB를 못 쓰는 환경에서만 compat으로 폴백하고, 그때도
+        20초에서 끊는다. 판단할 수 없으면 None (호출자가 기존 값을 유지).
+        """
+        path = ShyniBackend._refresh_path(db_item.target)
+        try:
+            from . import db_support
+            if db_support.db_ready():
+                found = db_support.exists_by_path(path)
+                logger.info(f'[Shyni] 반영 여부 확인(DB): item={db_item.id} in_library={found}')
+                return found
+        except Exception as e:
+            logger.warning(f'[Shyni] 반영 여부 확인(DB) 실패 — compat으로 폴백: item={db_item.id} {e}')
+        try:
+            url, token = ShyniBackend.get_config()
+            if not url or not token:
+                return None
+            probe_timeout = min(max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10), 20)
+            probe = requests.get(
+                f'{url}/compat/metadata_by_path',
+                params=ShyniBackend._by_path_params(path, section_id),
+                headers={'X-Plex-Token': token}, timeout=probe_timeout)
+            logger.info(f'[Shyni] 반영 여부 확인: item={db_item.id} '
+                        f'status={probe.status_code} in_library={probe.status_code == 200}')
+            return probe.status_code == 200
+        except Exception as e:
+            logger.warning(f'[Shyni] 반영 여부 확인 실패(무시): item={db_item.id} {e}')
+            return None
+
+    @staticmethod
     def request_scan(db_item):
         """ADD/REMOVE 공통 — 대상 경로가 속한 샤이니 Section을 찾아 부분 스캔 요청.
 
@@ -259,22 +293,12 @@ class ShyniBackend:
             if scan_mode == 'add':
                 body.update(ShyniBackend.gather_probe_payload(db_item, shyni_path))
                 # 반영 여부 확인은 리셋된 항목만 한다 — 이전 결과를 모르므로, 보내기 전에
-                # shyni에 직접 물어봐서 이미 라이브러리에 있는 항목인지 확인해 둔다.
+                # 이미 라이브러리에 있는 항목인지 확인해 둔다 (_probe_in_library).
                 # 일반 항목은 확인 없이 바로 보낸다 (확인이 느려 전체 처리가 늦어지는 것을 막기 위함)
                 if getattr(db_item, 'reset_done', None):
-                    try:
-                        # 이 조회는 실제로 수십 초 걸릴 수 있어 제한 시간을 설정으로 받는다
-                        probe_timeout = max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10)
-                        probe = requests.get(
-                            f'{url}/compat/metadata_by_path',
-                            params=ShyniBackend._by_path_params(
-                                ShyniBackend._refresh_path(db_item.target), section_id),
-                            headers=headers, timeout=probe_timeout)
-                        db_item.in_library = (probe.status_code == 200)
-                        logger.info(f'[Shyni] 반영 여부 확인: item={db_item.id} '
-                                    f'status={probe.status_code} in_library={db_item.in_library}')
-                    except Exception as e:
-                        logger.warning(f'[Shyni] 반영 여부 확인 실패(무시): item={db_item.id} {e}')
+                    found = ShyniBackend._probe_in_library(db_item, section_id)
+                    if found is not None:
+                        db_item.in_library = found
             res = requests.post(
                 f'{url}/library/sections/{section_id}/refresh', json=body,
                 headers={**headers, 'Accept': 'application/json',
