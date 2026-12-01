@@ -445,8 +445,12 @@ class ShyniBackend:
         if st in ShyniBackend.TERMINAL_OK:
             logger.info(f'[Shyni] 처리 완료: item={db_item.id} mode={db_item.mode} '
                         f'job={db_item.shyni_job_id} 소요={db_item.process_duration or "-"}')
-            if db_item.mode == 'ADD':
-                ShyniBackend._enrich_by_path(db_item)
+            # 앨범 정보(_enrich_by_path)는 확정에서 조회하지 않는다 —
+            # metadata_by_path가 shyni DB 부하 때 분 단위로 느려져 확정
+            # 저장까지 묶이는 병목이 실측됐다 (NAS400, 2026-12-01).
+            # 확정은 바로 저장하고, 앨범 정보는 backfill_meta_notes가
+            # 같은 기준으로 나중에 채운다 (meta_checked 없는 FINISH_SHYNI
+            # ADD 항목이 그 대상이라 표시만 조금 늦게 붙는다).
             db_item.set_status('FINISH_SHYNI', save=True)
         elif st in ShyniBackend.TERMINAL_FAIL:
             logger.warning(f'[Shyni] 처리 실패: item={db_item.id} mode={db_item.mode} 결과={st}')
@@ -937,11 +941,13 @@ class ShyniBackend:
 
     @staticmethod
     def backfill_meta_notes(limit=3):
-        """완료됐는데 앨범 정보가 없는 기존 항목을 새 기준으로 다시 확인한다.
+        """완료됐는데 앨범 정보가 없는 항목을 확인해 채운다.
 
-        이 기능이 배포되기 전에 끝난 항목들도 '메타 정보 없음'의 이유(하위 폴더
-        여부)가 붙도록 파일체크 주기마다 조금씩 나눠 확인한다. 확인한 항목은
-        meta_info의 meta_checked로 표시해 다시 보지 않는다."""
+        확정(finalize)은 앨범 정보를 조회하지 않고 바로 저장하므로,
+        새로 완료된 ADD 항목의 앨범 정보는 여기서 채워진다. '메타 정보
+        없음'의 이유(하위 폴더 여부)도 함께 붙는다. 파일체크 주기마다
+        조금씩 나눠 확인하고, 확인한 항목은 meta_info의 meta_checked로
+        표시해 다시 보지 않는다."""
         try:
             if not ShyniBackend.enabled():
                 return
