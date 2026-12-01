@@ -214,36 +214,23 @@ class ShyniBackend:
 
     @staticmethod
     def _probe_in_library(db_item, section_id):
-        """리셋 항목 전송 전 반영 여부 확인 — 릴레이 DB 직접 조회가 기본.
+        """리셋 항목 전송 전 반영 여부 확인 — 릴레이 DB 직접 조회로만 한다.
 
-        compat metadata_by_path는 shyni DB를 치는 조회라 디스크가 붐빌 때
-        분 단위로 매달려 전송 주기 전체를 붙잡은 전례가 있다 (2026-12-01
-        NAS 485번). DB를 못 쓰는 환경에서만 compat으로 폴백하고, 그때도
-        20초에서 끊는다. 판단할 수 없으면 None (호출자가 기존 값을 유지).
+        릴레이 DB가 설정돼 있지 않으면 확인 자체를 건너뛴다 (None) —
+        반영 여부는 확정 단계에서 판정하면 되고, shyni 재스캔은 무해하다.
+        compat metadata_by_path는 제한 시간을 걸어도 끊기지 않는 경우가
+        있어 (2026-12-01 NAS 485번) 전송 경로에 두지 않는다.
+        판단할 수 없으면 None (호출자가 기존 값을 유지).
         """
-        path = ShyniBackend._refresh_path(db_item.target)
         try:
             from . import db_support
-            if db_support.db_ready():
-                found = db_support.exists_by_path(path)
-                logger.info(f'[Shyni] 반영 여부 확인(DB): item={db_item.id} in_library={found}')
-                return found
-        except Exception as e:
-            logger.warning(f'[Shyni] 반영 여부 확인(DB) 실패 — compat으로 폴백: item={db_item.id} {e}')
-        try:
-            url, token = ShyniBackend.get_config()
-            if not url or not token:
+            if not db_support.db_ready():
                 return None
-            probe_timeout = min(max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10), 20)
-            probe = requests.get(
-                f'{url}/compat/metadata_by_path',
-                params=ShyniBackend._by_path_params(path, section_id),
-                headers={'X-Plex-Token': token}, timeout=probe_timeout)
-            logger.info(f'[Shyni] 반영 여부 확인: item={db_item.id} '
-                        f'status={probe.status_code} in_library={probe.status_code == 200}')
-            return probe.status_code == 200
+            found = db_support.exists_by_path(ShyniBackend._refresh_path(db_item.target))
+            logger.info(f'[Shyni] 반영 여부 확인(DB): item={db_item.id} in_library={found}')
+            return found
         except Exception as e:
-            logger.warning(f'[Shyni] 반영 여부 확인 실패(무시): item={db_item.id} {e}')
+            logger.warning(f'[Shyni] 반영 여부 확인(DB) 실패(무시): item={db_item.id} {e}')
             return None
 
     @staticmethod
