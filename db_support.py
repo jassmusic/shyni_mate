@@ -636,27 +636,6 @@ def meta_compute(library_id, progress_cb=None):
         conn.close()
 
 
-def exists_by_path(path):
-    """경로가 라이브러리에 반영돼 있는지 media_parts로 확인한다.
-
-    전송 전 반영 여부 확인 전용 — 경로는 절대 경로라 라이브러리를
-    가리지 않아도 유일하다. 파일 경로는 정확히 일치하는 것, 폴더
-    경로는 그 아래 파일이 하나라도 있는 것을 반영된 것으로 본다.
-    실행 상한 10초 — 전송 경로에서 부르는 조회라 매달리면 안 된다.
-    """
-    conn = connect(statement_timeout=10000)
-    try:
-        cur = conn.cursor()
-        like = (path.replace('\\', '\\\\').replace('%', '\\%')
-                .replace('_', '\\_') + '/%')
-        cur.execute('SELECT 1 FROM media_parts '
-                    'WHERE file_path = %s OR file_path LIKE %s LIMIT 1',
-                    (path, like))
-        return cur.fetchone() is not None
-    finally:
-        conn.close()
-
-
 def metadata_info(metadata_id):
     """메타데이터 한 건을 유형에 맞게 읽는다. 없으면 None.
 

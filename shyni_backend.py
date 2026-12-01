@@ -213,27 +213,6 @@ class ShyniBackend:
             logger.warning(f'[Shyni] {tag} 실패 — 다음 주기에 다시 시도 ({count}/5): item={db_item.id} {reason} ({e})')
 
     @staticmethod
-    def _probe_in_library(db_item, section_id):
-        """리셋 항목 전송 전 반영 여부 확인 — 릴레이 DB 직접 조회로만 한다.
-
-        릴레이 DB가 설정돼 있지 않으면 확인 자체를 건너뛴다 (None) —
-        반영 여부는 확정 단계에서 판정하면 되고, shyni 재스캔은 무해하다.
-        compat metadata_by_path는 제한 시간을 걸어도 끊기지 않는 경우가
-        있어 (2026-12-01 NAS 485번) 전송 경로에 두지 않는다.
-        판단할 수 없으면 None (호출자가 기존 값을 유지).
-        """
-        try:
-            from . import db_support
-            if not db_support.db_ready():
-                return None
-            found = db_support.exists_by_path(ShyniBackend._refresh_path(db_item.target))
-            logger.info(f'[Shyni] 반영 여부 확인(DB): item={db_item.id} in_library={found}')
-            return found
-        except Exception as e:
-            logger.warning(f'[Shyni] 반영 여부 확인(DB) 실패(무시): item={db_item.id} {e}')
-            return None
-
-    @staticmethod
     def request_scan(db_item):
         """ADD/REMOVE 공통 — 대상 경로가 속한 샤이니 Section을 찾아 부분 스캔 요청.
 
@@ -279,13 +258,10 @@ class ShyniBackend:
             }
             if scan_mode == 'add':
                 body.update(ShyniBackend.gather_probe_payload(db_item, shyni_path))
-                # 반영 여부 확인은 리셋된 항목만 한다 — 이전 결과를 모르므로, 보내기 전에
-                # 이미 라이브러리에 있는 항목인지 확인해 둔다 (_probe_in_library).
-                # 일반 항목은 확인 없이 바로 보낸다 (확인이 느려 전체 처리가 늦어지는 것을 막기 위함)
-                if getattr(db_item, 'reset_done', None):
-                    found = ShyniBackend._probe_in_library(db_item, section_id)
-                    if found is not None:
-                        db_item.in_library = found
+                # 전송 전 반영 여부 확인은 하지 않는다 — 리셋 항목도 바로 보낸다.
+                # metadata_by_path 사전 확인이 전송 주기를 붙잡은 전례가 있어
+                # (2026-12-01 NAS 485번) 전송 경로의 조회는 section_by_path로
+                # 통일하고, 반영 여부는 확정 단계에서 판정한다.
             res = requests.post(
                 f'{url}/library/sections/{section_id}/refresh', json=body,
                 headers={**headers, 'Accept': 'application/json',
