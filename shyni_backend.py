@@ -112,16 +112,13 @@ class ShyniBackend:
 
     @staticmethod
     def timeout_sec(kind):
-        """고급 설정의 시간 제한(초) — query(조회) 15 · send(전송) 30 · poll(작업 확인) 15.
+        """통신 시간 제한(초) — query(조회) 15 · send(전송) 30 · poll(작업 확인) 15.
 
-        0 이하이거나 읽기에 실패하면 종류별 기본값을 쓴다. 메타 조회는 이 값이
-        아니라 스캔 설정의 scan_probe_timeout_sec(반영 여부 확인 제한 시간)를 쓴다."""
-        defaults = {'query': 15, 'send': 30, 'poll': 15}
-        try:
-            val = P.ModelSetting.get_int(f'base_timeout_{kind}')
-        except Exception:
-            val = 0
-        return val if val and val > 0 else defaults.get(kind, 15)
+        코드 고정값이다 (0.9.10 — 종전에는 고급 설정 base_timeout_*으로
+        뺐지만 실제로 조정한 경우가 거의 없어 고정값으로 되돌렸다).
+        메타 조회는 이 값이 아니라 스캔 설정의 scan_probe_timeout_sec
+        (반영 여부 확인 제한 시간)를 쓴다."""
+        return {'query': 15, 'send': 30, 'poll': 15}.get(kind, 15)
 
     @staticmethod
     def _section_by_path(url, headers, shyni_path):
@@ -445,13 +442,18 @@ class ShyniBackend:
         if st in ShyniBackend.TERMINAL_OK:
             logger.info(f'[Shyni] 처리 완료: item={db_item.id} mode={db_item.mode} '
                         f'job={db_item.shyni_job_id} 소요={db_item.process_duration or "-"}')
-            # 앨범 정보(_enrich_by_path)는 확정에서 조회하지 않는다 —
-            # metadata_by_path가 shyni DB 부하 때 분 단위로 느려져 확정
-            # 저장까지 묶이는 병목이 실측됐다 (NAS400, 2026-12-01).
-            # 확정은 바로 저장하고, 앨범 정보는 backfill_meta_notes가
-            # 같은 기준으로 나중에 채운다 (meta_checked 없는 FINISH_SHYNI
-            # ADD 항목이 그 대상이라 표시만 조금 늦게 붙는다).
             db_item.set_status('FINISH_SHYNI', save=True)
+            # 앨범 정보는 저장한 뒤에 바로 채운다 (0.9.10) — 0.9.9u에서
+            # 확정 시 조회를 뺀 건 metadata_by_path가 느릴 때 조회가
+            # 확정 저장까지 묶었기 때문인데(NAS400, 2026-12-01), 이제
+            # 저장이 먼저 끝나 있어 조회가 매달려도 확정은 남는다.
+            # 조회는 20초로 상한하고, 실패해 확인 표시가 안 남으면
+            # backfill_meta_notes가 다음 주기에 종결 확인한다.
+            if db_item.mode == 'ADD':
+                before = db_item.meta_info
+                ShyniBackend._enrich_by_path(db_item, timeout_cap=20)
+                if db_item.meta_info is not before:
+                    db_item.save()
         elif st in ShyniBackend.TERMINAL_FAIL:
             if ShyniBackend._auto_retry(db_item, st):
                 return
@@ -926,83 +928,13 @@ class ShyniBackend:
             logger.error(f'[Shyni] finalize_waiting 오류: {e}')
 
     @staticmethod
-    def poll_late_completions(limit=3):
-        """분석시간 초과로 실패 표시한 항목의 shyni job을 뒤늦게 다시 확인한다.
-
-        실패로 확정해도 shyni job은 계속 돌 수 있어, 나중에 끝나면 그 시각을 항목에
-        남겨 목록 이력에 스캔완료가 이어서 표시되게 한다 (상태는 실패로 유지하고
-        복구는 리셋으로 한다). 실패 후 24시간 동안, 항목당 10분 간격으로,
-        주기마다 최대 limit개만 확인해 부하를 만들지 않는다."""
-        try:
-            if not ShyniBackend.enabled():
-                return
-            from sqlalchemy import or_
-            from .model_scan import ModelScanItem
-            with F.app.app_context():
-                now = datetime.now()
-                items = (F.db.session.query(ModelScanItem)
-                         .filter(ModelScanItem.status == 'FINISH_SHYNI_FAILED',
-                                 ModelScanItem.shyni_status == 'ANALYZE_TIMEOUT',
-                                 ModelScanItem.shyni_job_id.isnot(None),
-                                 ModelScanItem.shyni_late_result.is_(None),
-                                 ModelScanItem.completed_time >= now - timedelta(hours=24),
-                                 or_(ModelScanItem.shyni_late_checked_at.is_(None),
-                                     ModelScanItem.shyni_late_checked_at <= now - timedelta(minutes=10)))
-                         .order_by(ModelScanItem.completed_time.asc())
-                         .limit(limit).all())
-                if not items:
-                    return
-                url, token = ShyniBackend.get_config()
-                if not url or not token:
-                    return
-                headers = {'X-Plex-Token': token}
-                for item in items:
-                    item.shyni_late_checked_at = now
-                    job_id = str(item.shyni_job_id)
-                    if ':' in job_id:
-                        # refresh-wait:/refresh-scan: 같은 내부 표식은 실제 job이 아니다
-                        item.shyni_late_result = 'GONE'
-                        continue
-                    try:
-                        res = requests.get(f'{url}/compat/jobs/{job_id}',
-                                           headers=headers, timeout=ShyniBackend.timeout_sec('poll'))
-                        if res.status_code == 404:
-                            item.shyni_late_result = 'GONE'
-                            continue
-                        res.raise_for_status()
-                        job = res.json() or {}
-                    except Exception as e:
-                        logger.warning(f'[Shyni] 뒤늦은 완료 확인 실패(다음에 재확인): item={item.id} {e}')
-                        continue
-                    job_status = job.get('status')
-                    if job_status not in ('completed', 'failed'):
-                        continue
-                    finished = None
-                    raw_fin = job.get('finished_at')
-                    if raw_fin:
-                        try:
-                            finished = datetime.fromisoformat(str(raw_fin).replace('Z', '+00:00'))
-                            if finished.tzinfo is not None:
-                                finished = finished.astimezone().replace(tzinfo=None)
-                        except Exception:
-                            finished = None
-                    item.shyni_late_finished_at = finished or now
-                    item.shyni_late_result = 'FINISH' if job_status == 'completed' else 'FAILED'
-                    logger.info(f'[Shyni] 분석시간 초과 뒤 shyni job 뒤늦은 종료 확인: '
-                                f'item={item.id} job={job_id} 결과={item.shyni_late_result}')
-                F.db.session.commit()
-        except Exception as e:
-            logger.error(f'[Shyni] poll_late_completions 오류: {e}')
-
-    @staticmethod
     def backfill_meta_notes(limit=3):
-        """완료됐는데 앨범 정보가 없는 항목을 확인해 채운다.
+        """확정 때 앨범 정보를 못 채운 항목을 종결 확인한다.
 
-        확정(finalize)은 앨범 정보를 조회하지 않고 바로 저장하므로,
-        새로 완료된 ADD 항목의 앨범 정보는 여기서 채워진다. '메타 정보
-        없음'의 이유(하위 폴더 여부)도 함께 붙는다. 파일체크 주기마다
-        조금씩 나눠 확인하고, 확인한 항목은 meta_info의 meta_checked로
-        표시해 다시 보지 않는다."""
+        0.9.10부터 확정(finalize)이 저장 직후 바로 채우므로, 여기 오는
+        항목은 그 조회가 실패해 확인 표시(meta_checked)가 안 남은
+        경우뿐이다. 파일체크 주기마다 조금씩 나눠 한 번 더 조회하고,
+        그래도 안 되면 확인한 것으로 표시해 다시 보지 않는다."""
         try:
             if not ShyniBackend.enabled():
                 return

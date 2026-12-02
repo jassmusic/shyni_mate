@@ -31,7 +31,6 @@ Relay가 꺼져 있으면 계산하지 않고 화면에 안내만 보여 준다.
 (2026-11-20 사용자 결정). 상세를 열 때는 저장된 캐시를 그대로 보여 준다.
 """
 import json
-import threading
 import time
 
 from .setup import *
@@ -43,30 +42,44 @@ STATE_KEY = 'meta_view_state'
 BULK_KEY = 'meta_bulk_state'
 CACHE_KEY = 'meta_view_cache'
 INDEX_KEY = 'meta_view_cache_index'
-WATCH_INTERVAL = 10
 REQUEST_EXPIRE = 15 * 60
 # 계산 중(busy)인 채로 이 시간이 지나면 중단된 것으로 본다 — 계산 도중
 # ff가 재시작되면 busy가 남아 이후 조회가 전부 막히는 것을 막는다.
 BUSY_EXPIRE = 10 * 60
 
 
+_state_memo = {}
+_state_memo_at = 0.0
+
+
 def read_state():
+    # 짧은 메모 (2026-12-02 풀 고갈 대책) — 실행 중 잦은 상태 확인이
+    # 매번 연결 풀을 거치지 않게 한다. 감시 주기(10초)보다 짧게 잡아,
+    # 웹이 남긴 실행 요청은 다음 주기 확인 때 반드시 새로 읽는다.
+    global _state_memo, _state_memo_at
+    if _state_memo and time.time() - _state_memo_at < 2.0:
+        return dict(_state_memo)
     try:
         raw = P.ModelSetting.get(STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
-                return state
+                _state_memo = state
+                _state_memo_at = time.time()
+                return dict(state)
     except Exception:
         pass
-    return {}
+    return dict(_state_memo)
 
 
 def write_state(**kwargs):
-    state = read_state()
+    global _state_memo, _state_memo_at
+    state = dict(_state_memo) if _state_memo else read_state()
     state.update(kwargs)
     try:
         P.ModelSetting.set(STATE_KEY, json.dumps(state))
+        _state_memo = state
+        _state_memo_at = time.time()
     except Exception as e:
         logger.warning(f'[Meta] 조회 상태 저장 실패: {e}')
     return state
@@ -254,6 +267,9 @@ def request_view(lib_id, force=False):
     pending = requested_at > finished_at and now - requested_at < REQUEST_EXPIRE
     if pending:
         if str(state.get('lib')) == str(lib_id):
+            # 이미 접수된 같은 라이브러리 요청 — 디스패치가 유실됐을
+            # 경우에 대비해 한 번 더 건다 (디스패치 쪽에서 중복을 가린다)
+            _dispatch_async(dispatch_view)
             return state
         # 다른 라이브러리의 조회가 대기 중이면 덮어쓰지 않고 거부한다 —
         # 덮어쓰면 그 라이브러리는 계산되지 않은 채 화면만 오래 기다리게 된다.
@@ -265,8 +281,10 @@ def request_view(lib_id, force=False):
     # 낡은 값이 남아 있으면 완료 표시의 소요시간이 터무니없이 커진다
     # (휴지통 조회에서 102분으로 나온 전례, 2026-11-18).
     # 워커가 계산을 시작하면 compute_view가 새 started_at을 찍는다.
-    return write_state(lib=lib_id, requested_at=now, progress=0, error=None,
-                       cancel=False, cancelled=False, started_at=None)
+    state = write_state(lib=lib_id, requested_at=now, progress=0, error=None,
+                        cancel=False, cancelled=False, started_at=None)
+    _dispatch_async(dispatch_view)
+    return state
 
 
 def read_bulk():
@@ -305,7 +323,8 @@ def request_bulk(lib_ids):
         return {'ret': 'fail', 'msg': '조회할 라이브러리가 없습니다.'}
     write_bulk(active=True, cancel=False, cancelled=False, libs=libs, done=0,
                errors=0, total=len(libs), current=None,
-               started_at=time.time(), finished_at=None)
+               started_at=time.time(), updated_at=time.time(), finished_at=None)
+    _dispatch_async(dispatch_bulk)
     return {'ret': 'success', 'total': len(libs)}
 
 
@@ -425,7 +444,8 @@ def compute_view(lib_id):
         if not write_cache(lib_id, data):
             # 캐시를 저장하지 못했으면 완료 표시를 남기지 않고 오류로 끝낸다.
             # finished_at은 함께 찍는다 — 화면이 오류를 보려면 끝난 시각이
-            # 필요하고, 안 찍으면 감시 루프가 같은 계산을 계속 다시 돌린다
+            # 필요하고, 안 찍으면 요청이 남은 것으로 보여 디스패치가 같은
+            # 계산을 계속 다시 돌린다
             write_state(busy=False, progress=0, finished_at=time.time(),
                         error='조회 결과를 저장하지 못했습니다. 다시 조회해 주세요.')
             logger.warning(f'[Meta] 메타 조회 캐시 저장 실패로 오류 처리: 라이브러리 {lib_id}')
@@ -445,55 +465,103 @@ def compute_view(lib_id):
                     error=str(e))
 
 
-class TaskMetaView:
-    watch_thread = None
+def _dispatch_async(task):
+    """Celery 작업을 큐에 넣는다 — 실패해도 요청 기록은 남아 있어,
+    다음 요청이나 시작 점검이 이어서 처리한다."""
+    try:
+        task.apply_async()
+    except Exception as e:
+        logger.warning(f'[Meta] 작업 디스패치 실패(요청은 남겨 둠): {e}')
 
+
+@F.celery.task
+def dispatch_view():
+    """단일 조회 디스패치 — 요청이 남아 있으면 계산한다.
+
+    종전 감시 루프가 하던 일(요청 확인·busy 만료 복구)을 요청 시점에
+    하는 것으로, 요청이 없으면 아무것도 하지 않는다. 전체 조회가
+    진행 중이면 끝난 뒤에 계산한다 (상태·캐시를 함께 쓰기 때문).
+    전체 조회가 죽은 채 남았으면(갱신 시각 만료 + 계산 없음) 정리하고
+    진행한다."""
+    try:
+        while True:
+            bulk = read_bulk()
+            if not bulk.get('active'):
+                break
+            last = bulk.get('updated_at') or bulk.get('started_at') or 0
+            if last and time.time() - last > BUSY_EXPIRE \
+                    and not read_state().get('busy'):
+                logger.warning('[Meta] 중단된 전체 조회 감지 — 정리하고 단일 조회를 진행합니다')
+                write_bulk(active=False, cancelled=True,
+                           finished_at=time.time(), current=None)
+                break
+            time.sleep(5)
+        state = read_state()
+        if state.get('busy'):
+            started_at = state.get('started_at') or 0
+            if started_at and time.time() - started_at > BUSY_EXPIRE:
+                logger.warning('[Meta] 중단된 메타 조회 계산 감지 — busy를 풀고 다시 계산합니다')
+                state = write_state(busy=False, progress=0)
+            else:
+                return
+        state = read_state()
+        if (state.get('requested_at') or 0) > (state.get('finished_at') or 0):
+            compute_view(state.get('lib'))
+    except Exception as e:
+        logger.error(f'[Meta] 메타 조회 디스패치 오류: {e}')
+
+
+@F.celery.task
+def dispatch_bulk():
+    """전체 조회 디스패치 — 라이브러리를 한 작업 안에서 순서대로 계산한다.
+
+    종전에는 감시 루프가 10초마다 한 라이브러리씩 넘겼는데, 그 순서를
+    작업 안으로 옮긴 것이다. 단일 조회가 실행 중이면 그 계산이 끝난
+    뒤에 이어 하고, 취소 표시가 있으면 진행 중이던 라이브러리까지만
+    마치고 멈춘다."""
+    try:
+        while True:
+            bulk = read_bulk()
+            if not bulk.get('active'):
+                return
+            if bulk.get('cancel'):
+                write_bulk(active=False, cancelled=True,
+                           finished_at=time.time(), current=None)
+                logger.info('[Meta] 전체 조회 취소됨')
+                return
+            state = read_state()
+            if state.get('busy'):
+                started_at = state.get('started_at') or 0
+                if started_at and time.time() - started_at > BUSY_EXPIRE:
+                    logger.warning('[Meta] 중단된 메타 조회 계산 감지 — busy를 풀고 다시 계산합니다')
+                    write_state(busy=False, progress=0)
+                    continue
+                time.sleep(5)
+                continue
+            libs = bulk.get('libs') or []
+            done = bulk.get('done') or 0
+            if done >= len(libs):
+                write_bulk(active=False, finished_at=time.time(), current=None)
+                logger.info(f'[Meta] 전체 조회 완료: {len(libs)}개 라이브러리')
+                return
+            write_bulk(current=libs[done], updated_at=time.time())
+            compute_view(libs[done])
+            errors = bulk.get('errors') or 0
+            if read_state().get('error'):
+                errors += 1
+            write_bulk(done=done + 1, errors=errors, current=None,
+                       updated_at=time.time())
+    except Exception as e:
+        logger.error(f'[Meta] 전체 조회 디스패치 오류: {e}')
+
+
+class TaskMetaView:
     @F.celery.task
     def start():
-        if TaskMetaView.watch_thread is None:
-            TaskMetaView.watch_thread = threading.Thread(
-                target=TaskMetaView.watch_function, args=())
-            TaskMetaView.watch_thread.daemon = True
-            TaskMetaView.watch_thread.start()
-            logger.info('SHYNI META VIEW 조회 워커 대기')
-
-    @staticmethod
-    def watch_function():
-        while True:
-            try:
-                state = read_state()
-                if state.get('busy'):
-                    started_at = state.get('started_at') or 0
-                    if started_at and time.time() - started_at > BUSY_EXPIRE:
-                        logger.warning('[Meta] 중단된 메타 조회 계산 감지 — busy를 풀고 다시 계산합니다')
-                        state = write_state(busy=False, progress=0)
-                requested_at = state.get('requested_at') or 0
-                finished_at = state.get('finished_at') or 0
-                if requested_at > finished_at and not state.get('busy'):
-                    compute_view(state.get('lib'))
-                # 전체 조회 — 단일 조회가 비어 있을 때 라이브러리를 하나씩
-                # 계산해 캐시를 채운다. 취소가 표시되면 진행 중이던 것까지만
-                # 마치고 멈춘다 (계산 하나의 쿼리는 중간에 끊지 않는다).
-                bulk = read_bulk()
-                if bulk.get('active') and not read_state().get('busy'):
-                    if bulk.get('cancel'):
-                        write_bulk(active=False, cancelled=True,
-                                   finished_at=time.time(), current=None)
-                        logger.info('[Meta] 전체 조회 취소됨')
-                    else:
-                        libs = bulk.get('libs') or []
-                        done = bulk.get('done') or 0
-                        if done >= len(libs):
-                            write_bulk(active=False, finished_at=time.time(),
-                                       current=None)
-                            logger.info(f'[Meta] 전체 조회 완료: {len(libs)}개 라이브러리')
-                        else:
-                            write_bulk(current=libs[done])
-                            compute_view(libs[done])
-                            errors = bulk.get('errors') or 0
-                            if read_state().get('error'):
-                                errors += 1
-                            write_bulk(done=done + 1, errors=errors, current=None)
-            except Exception as e:
-                logger.error(f'[Meta] 메타 조회 워커 오류: {e}')
-            time.sleep(WATCH_INTERVAL)
+        # 감시 스레드는 0.9.10에서 걷어냈다 — 요청 시점 디스패치로 돈다.
+        # 시작 때는 이전 실행이 남긴 요청·전체 조회가 있으면 이어지게
+        # 디스패치만 건다.
+        _dispatch_async(dispatch_view)
+        if read_bulk().get('active'):
+            _dispatch_async(dispatch_bulk)
+        logger.info('SHYNI META VIEW 조회 워커 대기 (디스패치 방식)')

@@ -30,7 +30,6 @@
 폴더 하나가 실패해도 나머지는 계속 실행한다.
 """
 import json
-import threading
 import time
 
 import requests
@@ -42,7 +41,6 @@ from .shyni_backend import ShyniBackend
 logger = P.logger
 
 STATE_KEY = 'trash_sel_state'
-WATCH_INTERVAL = 10
 REQUEST_EXPIRE = 15 * 60
 # 실행 중(busy)인 채로 이 시간이 지나면 중단된 것으로 본다 — 실행은 이
 # 워커의 감시 루프가 동기적으로 수행하므로, 루프가 비어 있는데 busy가
@@ -54,23 +52,38 @@ MODE_LABEL = {'refresh': '새로고침', 'scan': '스캔',
               'refresh_scan': '새로고침 후 스캔'}
 
 
+_state_memo = {}
+_state_memo_at = 0.0
+
+
 def read_sel_state():
+    # 짧은 메모 (2026-12-02 풀 고갈 대책) — 실행 중 잦은 상태 확인이
+    # 매번 연결 풀을 거치지 않게 한다. 감시 주기(10초)보다 짧게 잡아,
+    # 웹이 남긴 실행 요청은 다음 주기 확인 때 반드시 새로 읽는다.
+    global _state_memo, _state_memo_at
+    if _state_memo and time.time() - _state_memo_at < 2.0:
+        return dict(_state_memo)
     try:
         raw = P.ModelSetting.get(STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
-                return state
+                _state_memo = state
+                _state_memo_at = time.time()
+                return dict(state)
     except Exception:
         pass
-    return {}
+    return dict(_state_memo)
 
 
 def write_sel_state(**kwargs):
-    state = read_sel_state()
+    global _state_memo, _state_memo_at
+    state = dict(_state_memo) if _state_memo else read_sel_state()
     state.update(kwargs)
     try:
         P.ModelSetting.set(STATE_KEY, json.dumps(state, ensure_ascii=False))
+        _state_memo = state
+        _state_memo_at = time.time()
     except Exception as e:
         logger.warning(f'[Trash] 선택 실행 상태 저장 실패: {e}')
     return state
@@ -121,11 +134,15 @@ def request_selected_action(lib_id, mode, folders):
     finished_at = state.get('finished_at') or 0
     if requested_at > finished_at and now - requested_at < REQUEST_EXPIRE:
         return None
-    return write_sel_state(lib=int(lib_id), mode=mode, folders=folders,
-                           total=len(folders), done=0, current='',
-                           results=[], requested_at=now, started_at=None,
-                           finished_at=state.get('finished_at'),
-                           error=None)
+    state = write_sel_state(lib=int(lib_id), mode=mode, folders=folders,
+                            total=len(folders), done=0, current='',
+                            results=[], requested_at=now, started_at=None,
+                            finished_at=state.get('finished_at'),
+                            error=None)
+    # 실행 인자는 상태가 아니라 작업 인자로 넘긴다 (0.9.10 디스패치) —
+    # 요청 기록은 유실 대비로 남겨 두어, 시작 때 남은 요청을 이어받는다.
+    _dispatch_async(dispatch_selected, state)
+    return state
 
 
 def _refresh_ok(ret):
@@ -236,32 +253,48 @@ def run_selected_action(state):
         write_sel_state(busy=False, current='', finished_at=time.time())
 
 
-class TaskTrashSelected:
-    watch_thread = None
+def _dispatch_async(task, *args):
+    """Celery 작업을 큐에 넣는다 — 실패해도 요청 기록은 남아 있어,
+    시작 때 점검이 이어서 처리한다."""
+    try:
+        task.apply_async(args=args)
+    except Exception as e:
+        logger.warning(f'[Trash] 작업 디스패치 실패(요청은 남겨 둠): {e}')
 
+
+@F.celery.task
+def dispatch_selected(state):
+    """선택 실행 디스패치 — 인자로 받은 요청을 실행한다.
+
+    이미 실행 중이면(busy가 살아 있으면) 건드리지 않는다 — 실행은
+    폴더 단위 실제 작업(새로고침·스캔 전송)이라 중복 실행을 막는 게
+    중요하다. busy가 만료된 채면 중단된 실행으로 보고 풀고 진행한다."""
+    try:
+        cur = read_sel_state()
+        if cur.get('busy'):
+            started_at = cur.get('started_at') or 0
+            if started_at and time.time() - started_at > BUSY_EXPIRE:
+                logger.warning('[Trash] 중단된 선택 실행 감지 — busy를 풀고 다시 실행합니다')
+                write_sel_state(busy=False)
+            else:
+                return
+        # 인자 스냅샷보다 새 요청이 기록돼 있으면 그쪽을 실행한다
+        if (cur.get('requested_at') or 0) > (state.get('requested_at') or 0):
+            state = cur
+        if (state.get('requested_at') or 0) <= (state.get('finished_at') or 0):
+            return
+        run_selected_action(state)
+    except Exception as e:
+        logger.error(f'[Trash] 선택 실행 디스패치 오류: {e}')
+
+
+class TaskTrashSelected:
     @F.celery.task
     def start():
-        if TaskTrashSelected.watch_thread is None:
-            TaskTrashSelected.watch_thread = threading.Thread(
-                target=TaskTrashSelected.watch_function, args=())
-            TaskTrashSelected.watch_thread.daemon = True
-            TaskTrashSelected.watch_thread.start()
-            logger.info('SHYNI TRASH SELECTED 선택 실행 워커 대기')
-
-    @staticmethod
-    def watch_function():
-        while True:
-            try:
-                state = read_sel_state()
-                if state.get('busy'):
-                    started_at = state.get('started_at') or 0
-                    if started_at and time.time() - started_at > BUSY_EXPIRE:
-                        logger.warning('[Trash] 중단된 선택 실행 감지 — busy를 풀고 다시 실행합니다')
-                        state = write_sel_state(busy=False)
-                requested_at = state.get('requested_at') or 0
-                finished_at = state.get('finished_at') or 0
-                if requested_at > finished_at and not state.get('busy'):
-                    run_selected_action(state)
-            except Exception as e:
-                logger.error(f'[Trash] 선택 실행 워커 오류: {e}')
-            time.sleep(WATCH_INTERVAL)
+        # 감시 스레드는 0.9.10에서 걷어냈다 — 요청 시점 디스패치로 돈다.
+        # 시작 때는 이전 실행이 남긴 미실행 요청이 있으면 이어받는다.
+        state = read_sel_state()
+        if (state.get('requested_at') or 0) > (state.get('finished_at') or 0) \
+                and not state.get('busy'):
+            _dispatch_async(dispatch_selected, state)
+        logger.info('SHYNI TRASH SELECTED 선택 실행 워커 대기 (디스패치 방식)')

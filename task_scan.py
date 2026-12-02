@@ -27,109 +27,22 @@ class Task:
     # (정체 판정 → 스레드 교체)는 걷어냈다.
     WATCH_INTERVAL = 60
 
-    # 디스크 양보 임계값 기본값 — /proc/pressure/io의 full avg10(%)이 이 값 이상이면
-    # 신규 전송을 한 주기 미룬다. FF 웹이 10초 넘게 늦어졌던 사고 때 실측이
-    # 60%였고, 평소 스캔 부하에서는 그 아래에 머무는 값으로 잡았다.
-    # 실제 값은 설정(scan_io_yield_threshold)에서 읽는다. 기본값 40.
-    IO_YIELD_THRESHOLD_DEFAULT = 40.0
-
-    # 메모리 양보 임계값 기본값 (MB) — 스왑 사용량이 이 값 이상이면 신규 전송을
-    # 한 주기 미룬다. 2026-11-22 실측: 스왑 2.1GB에서 실패가 시작되고
-    # 2.7GB에서 분석이 멈춰 201건이 ANALYZE_TIMEOUT으로 실패했다.
-    # 실제 값은 설정(scan_mem_yield_threshold)에서 읽는다. 기본값 2048.
-    MEM_YIELD_THRESHOLD_DEFAULT = 2048
-
-    # 양보 굶김 방지 상한(초) — 디스크·메모리 양보가 이 시간 이상 전송을
-    # 막고 있으면 한 주기는 양보를 무시하고 전송한다. 2026-12-01 실측:
-    # io pressure가 임계 위에 머무는 동안 전송이 매 주기 미뤄져 시간당
-    # 32개까지 떨어졌고, 사람이 직접 양보를 꺼야 풀렸다.
-    YIELD_OVERRIDE_SEC = 1800
-
-    @staticmethod
-    def _io_pressure_full_avg10():
-        """디스크 대기 pressure의 full avg10(%) — 읽지 못하면 None.
-
-        컨테이너 안에서 읽어도 호스트 전체 값이다 (pressure는 네임스페이스로
-        나뉘지 않는다). full은 모든 스레드가 멈춰 있던 비율이라, 디스크가
-        포화해 다른 작업까지 줄 서는 정도를 그대로 보여 준다."""
-        try:
-            with open('/proc/pressure/io') as f:
-                for line in f:
-                    if line.startswith('full'):
-                        for part in line.split():
-                            if part.startswith('avg10='):
-                                return float(part.split('=', 1)[1])
-        except Exception:
-            pass
-        return None
-
-    @staticmethod
-    def _swap_used_mb():
-        """스왑 사용량(MB) — /proc/meminfo의 SwapTotal - SwapFree.
-
-        스왑이 늘어난다는 건 메모리가 부족해 디스크를 쓰고 있다는 뜻이다.
-        컨테이너 안에서 읽어도 호스트 전체 값이다 (meminfo는 네임스페이스로
-        나뉘지 않는다). 읽지 못하면 None."""
-        try:
-            total = free = None
-            with open('/proc/meminfo') as f:
-                for line in f:
-                    if line.startswith('SwapTotal:'):
-                        total = int(line.split()[1])  # kB
-                    elif line.startswith('SwapFree:'):
-                        free = int(line.split()[1])  # kB
-                    if total is not None and free is not None:
-                        break
-            if total is None or free is None:
-                return None
-            return (total - free) / 1024.0
-        except Exception:
-            return None
+    _stage_last = {}
 
     @staticmethod
     def _set_stage(setting_key, stage):
         """현재 주기 단계를 기록한다 — 느려졌을 때 어느 단계인지 화면·
-        로그에서 바로 알 수 있게 설정에도 남긴다. 판정에는 쓰지 않는다."""
+        로그에서 바로 알 수 있게 설정에도 남긴다. 판정에는 쓰지 않는다.
+        단계가 그대로면 쓰지 않는다 (2026-12-02: 같은 값 반복 쓰기가
+        연결 풀을 갉아먹어, 단계가 바뀔 때만 기록하게 했다)."""
+        if Task._stage_last.get(setting_key) == stage:
+            return
         try:
             P.ModelSetting.set(setting_key,
                                json.dumps({'stage': stage, 'ts': time.time()}))
+            Task._stage_last[setting_key] = stage
         except Exception:
             pass
-
-    @staticmethod
-    def _yield_block_since():
-        """양보가 전송을 막기 시작한 시각(epoch) — 없으면 None."""
-        try:
-            v = P.ModelSetting.get('scan_yield_block_since')
-            return float(v) if v else None
-        except Exception:
-            return None
-
-    @staticmethod
-    def _set_yield_block_since(value):
-        try:
-            P.ModelSetting.set('scan_yield_block_since',
-                               '' if value is None else str(value))
-        except Exception:
-            pass
-
-    @staticmethod
-    def _yield_override_decision(since, now, blocked_now):
-        """양보 굶김 방지 판정 — (이번 주기 양보 무시 여부, 새 시작 시각).
-
-        - 막고 있지 않으면: (False, None) — 기록을 지운다
-        - 막기 시작했으면: (False, now) — 잰 시각을 남긴다
-        - 상한 미만으로 막는 중: (False, since) — 그대로 둔다
-        - 상한 이상 막는 중: (True, now) — 이번 주기는 전송하고,
-          다음 막힘부터 다시 잰다 (양보가 계속돼도 30분마다 한 주기씩은 흐른다)
-        """
-        if not blocked_now:
-            return False, None
-        if since is None:
-            return False, now
-        if now - since >= Task.YIELD_OVERRIDE_SEC:
-            return True, now
-        return False, since
 
     @staticmethod
     def _sleep_interval():
@@ -199,18 +112,14 @@ class Task:
         # ffprobe 대기 중(probe_assembling)인 job은 shyni가 남은 데이터를 기다리며
         # 실제로는 스캔하지 않는 상태라 세지 않는다 (예외 — 그래야 그 사이에
         # 다음 스캔이 진행된다).
-        # analyze 대기 시간(scan_analyze_wait_min)을 넘겨 실행 중인 항목도 세지 않는다 —
+        # analyze 대기 시간(고정 5분)을 넘겨 실행 중인 항목도 세지 않는다 —
         # analyze 단계에서 멈춘 job이 슬롯을 계속 차지하면 큐 전체가 막힌다.
         # 항목 자체의 상태는 바꾸지 않고 게이트 계산에서만 빼며, shyni가 스캔을
         # 끝내면 폴링이 확정해 정상적으로 완료 처리된다.
-        # 설정값이 0이면 이 제외를 하지 않는다 (기능 끔).
         # REFRESH 등록 대기(refresh-scan:)는 실제 등록 스캔이 도는 구간을 포함하므로
         # 종전대로 계속 센다.
-        # get_int은 값이 비면 None을 돌려준다 — 0은 '기능 끔'이라 의미가 있어
-        # or 기본값이 아니라 None일 때만 기본값(5분)으로 채운다
-        wait_min = P.ModelSetting.get_int('scan_analyze_wait_min')
-        if wait_min is None:
-            wait_min = 5
+        # 대기 시간은 코드 고정값이다 (0.9.10 — ModelScanItem.ANALYZE_WAIT_MIN).
+        wait_min = ModelScanItem.analyze_wait_min_cached()
         now = datetime.now()
         with F.app.app_context():
             base = F.db.session.query(ModelScanItem).filter(
@@ -288,6 +197,11 @@ class Task:
         items = (ModelScanItem.get_list_by_status('READY')
                  if ready_count > 0 else [])
         max_scan_count = max(P.ModelSetting.get_int('scan_max_scan_count') or 2, 1)
+        # 연동·새로고침 사용 여부는 주기당 한 번만 읽는다 — 항목마다
+        # 읽으면 수백 건 주기에서 연결 풀 호출이 그만큼 늘어난다
+        # (2026-12-02 풀 고갈 대책).
+        shyni_use = P.ModelSetting.get_bool('scan_shyni_use')
+        use_vfs_refresh = P.ModelSetting.get_bool('scan_use_vfs_refresh')
         running = Task.running_shyni_count()
         assembling = Task.assembling_shyni_count()
         # 정말 한가한 주기인지 — 실행 중 항목이 있으면 확인 주기가
@@ -296,36 +210,10 @@ class Task:
         cycle_idle = (ready_count == 0 and running == 0
                       and assembling == 0)
         pending_groups = Task.running_probe_groups()
-        # 디스크 양보 판단은 주기당 한 번만 한다 — 켜져 있을 때만 읽는다
-        io_pressure = (Task._io_pressure_full_avg10()
-                       if P.ModelSetting.get_bool('scan_io_yield_use') else None)
-        io_threshold = P.ModelSetting.get_int('scan_io_yield_threshold') or Task.IO_YIELD_THRESHOLD_DEFAULT
-        io_yield = io_pressure is not None and io_pressure >= io_threshold
-        if io_yield:
-            logger.info(f'[Scan] 디스크 대기가 높아 신규 전송을 한 주기 미룹니다 '
-                        f'(io pressure full avg10={io_pressure:.0f}% >= {io_threshold:.0f}%)')
-        # 메모리 양보 판단도 주기당 한 번만 한다 — 켜져 있을 때만 읽는다
-        swap_used = (Task._swap_used_mb()
-                     if P.ModelSetting.get_bool('scan_mem_yield_use') else None)
-        mem_threshold = P.ModelSetting.get_int('scan_mem_yield_threshold') or Task.MEM_YIELD_THRESHOLD_DEFAULT
-        mem_yield = swap_used is not None and swap_used >= mem_threshold
-        if mem_yield:
-            logger.info(f'[Scan] 스왑 사용량이 많아 신규 전송을 한 주기 미룹니다 '
-                        f'(swap 사용량={swap_used:.0f}MB >= {mem_threshold}MB)')
-        # 양보 굶김 방지 — 양보가 상한 시간 이상 전송을 막고 있으면 이번
-        # 주기는 양보를 무시한다. 막는 중이 아니면 시작 시각 기록을 지운다.
-        blocked_now = ((io_yield or mem_yield) and ready_count > 0
-                       and running < max_scan_count)
-        since = Task._yield_block_since()
-        override, new_since = Task._yield_override_decision(
-            since, time.time(), blocked_now)
-        if new_since != since:
-            Task._set_yield_block_since(new_since)
-        if override:
-            logger.warning(f'[Scan] 양보가 {Task.YIELD_OVERRIDE_SEC // 60}분 이상 이어져 '
-                           f'이번 주기는 전송합니다 (미전송 {ready_count}건)')
-            io_yield = False
-            mem_yield = False
+        # 디스크·메모리 양보(scan_io_yield_*, scan_mem_yield_*)는 0.9.10에서
+        # 제거했다 — 임계에 걸리면 신규 전송이 매 주기 미뤄져 사실상 상시
+        # 브레이크였고(2026-12-01 실측: 시간당 32개), 부하 조절은 동시 스캔
+        # 수 게이트가 맡는다.
         for item in items:
             dirty = False
             try:
@@ -343,7 +231,7 @@ class Task:
                 # Shyni 연동 사용이 꺼져 있으면 shyni로만 보내지 않는다 (단, 리셋한 항목은 전송한다).
                 # 보류될 항목은 아래에서 VFS 새로고침보다 먼저 확정하므로,
                 # VFS 새로고침(scan_use_vfs_refresh)은 실제로 전송할 항목만 탄다.
-                hold_send = not P.ModelSetting.get_bool('scan_shyni_use') and not getattr(item, 'reset_done', None)
+                hold_send = not shyni_use and not getattr(item, 'reset_done', None)
                 if not hold_send and running >= max_scan_count:
                     # 동시 스캔 수 제한 — 항목별 직렬 처리.
                     # 단, 실행 중인 스캔과 같은 probe 그룹의 이어지는 ffprobe 데이터은 예외로 통과시킨다.
@@ -354,16 +242,6 @@ class Task:
                     continuation = bool(group) and pending_groups.get(group['id'], 0) > 0
                     if not continuation:
                         continue
-                # 디스크 양보 — 대기가 높으면 신규 전송만 한 주기 미룬다.
-                # 게이트 대기와 마찬가지로 파일체크 횟수는 올리지 않고,
-                # 이미 전송된 항목의 확정과 probe 이어지는 데이터는 막지 않는다.
-                if io_yield and not hold_send and not continuation:
-                    continue
-                # 메모리 양보 — 스왑 사용량이 많으면 신규 전송만 한 주기 미룬다.
-                # 디스크 양보와 독립으로 동작하며, 같은 방식으로 확정과
-                # probe 이어지는 데이터는 막지 않는다.
-                if mem_yield and not hold_send and not continuation:
-                    continue
                 # 여기서부터 항목이 실제로 바뀌므로 이번 주기 끝에 저장한다.
                 # 게이트·보류로 건너뛴 항목까지 매주기 전부 저장하면 쓰기
                 # 잠금이 상시 걸려 웹 화면 조회가 함께 멈춘다 (2026-11-11).
@@ -388,7 +266,7 @@ class Task:
                         item.held = True
                         logger.info(f'[Scan] 보류 확정 (Shyni 연동 꺼짐): item={item.id} {item.target}')
                     continue
-                if item.mode == 'ADD' and P.ModelSetting.get_bool('scan_use_vfs_refresh') and not item.vfs_done:
+                if item.mode == 'ADD' and use_vfs_refresh and not item.vfs_done:
                     # VFS 새로고침은 걸기만 하고 기다리지 않는다 (2026-12-01
                     # 단순화). 종전에는 부모 경로 동기 새로고침 + 대상 job
                     # 완료 폴링까지 전송 앞단에서 기다려, 한 항목의 대기가
@@ -481,9 +359,6 @@ class Task:
         # 샤이니 job 상태 확정 — 주기당 1회 폴링
         Task._set_stage('scan_cycle_stage', 'poll_running')
         ShyniBackend.poll_running()
-        # 분석시간 초과로 실패 표시한 항목의 뒤늦은 종료 확인 (주기당 소수만)
-        Task._set_stage('scan_cycle_stage', 'poll_late')
-        ShyniBackend.poll_late_completions()
         # 완료됐는데 앨범 정보가 없는 기존 항목의 메타 정보 갱신 (주기당 소수만)
         Task._set_stage('scan_cycle_stage', 'backfill')
         ShyniBackend.backfill_meta_notes()

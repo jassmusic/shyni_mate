@@ -83,9 +83,6 @@ class ModuleTrash(PluginModuleBase):
             f'{self.name}_jobs': '[]',
             f'{self.name}_db_delete_day': '30',
             f'{self.name}_db_auto_delete': 'True',
-            # 진행 중 표시 정리 시간(분) — 진행 상태를 확인할 방법이 없을 때
-            # 이 시간이 지나면 '중단됨'으로 정리한다. 0이면 끈다 (기본값 30)
-            f'{self.name}_stuck_timeout_min': '30',
             # 새로고침 진행 확인 시간(분) — 폴더 새로고침이 끝나기를
             # 기다린다. 진행 중이면 계속 기다리고, 새로고침 상태를 확인할
             # 수 없는 상황이 이 시간만큼 계속되면 실패로 정리한다.

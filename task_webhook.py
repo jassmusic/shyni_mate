@@ -36,13 +36,13 @@ from datetime import datetime, timezone
 
 import requests
 
+from .setting_io import get_cached
 from .setup import *
 
 logger = P.logger
 
 PLAY_QUEUE_KEY = 'webhook_play_queue'
 LIB_BUFFER_KEY = 'webhook_library_buffer'
-WATCH_INTERVAL = 5
 MAX_PLAY_QUEUE = 100
 MAX_LIB_TRACKS = 2000
 MAX_THUMB_BYTES = 1024 * 1024
@@ -74,11 +74,12 @@ _lock = threading.Lock()
 
 # ---------- 설정 ----------
 def _use():
-    return P.ModelSetting.get_bool('webhook_use')
+    # 5초 캐시 (2026-12-02 풀 고갈 대책) — 주기마다 풀을 거치지 않는다.
+    return get_cached('webhook_use') == 'True'
 
 
 def _url():
-    return (P.ModelSetting.get('webhook_discord_url') or '').strip()
+    return (get_cached('webhook_discord_url') or '').strip()
 
 
 def _attach_thumb():
@@ -181,15 +182,18 @@ def _b64_bytes(b64):
 
 # ---------- 수신 쪽 (웹 프로세스에서 호출) ----------
 def handle_event(payload, thumb_bytes):
-    """수신 라우트가 호출한다. 쌓기만 하고, 전송은 워커가 한다."""
+    """수신 라우트가 호출한다. 쌓은 뒤 drain 작업을 바로 디스패치한다
+    (0.9.10 — 종전에는 워커의 감시 루프가 5초마다 비웠다)."""
     if not isinstance(payload, dict) or not _use():
         return
     event = payload.get('event') or ''
     if event in PLAY_EVENTS:
-        enqueue_play(payload, thumb_bytes)
+        if enqueue_play(payload, thumb_bytes):
+            _dispatch_async(dispatch_drain)
     elif event == 'library.new':
         if P.ModelSetting.get_bool('webhook_library_use'):
             buffer_library_new(payload, thumb_bytes)
+            _dispatch_async(dispatch_drain)
 
 
 def enqueue_play(payload, thumb_bytes):
@@ -518,27 +522,74 @@ def flush_library_buffer(force=False):
     return sent_any
 
 
-class TaskWebhook:
-    watch_thread = None
+def _dispatch_async(task, countdown=None):
+    """Celery 작업을 큐에 넣는다 — 실패해도 버퍼는 남아 있어, 다음
+    이벤트나 시작 때의 drain이 이어서 처리한다."""
+    try:
+        if countdown:
+            task.apply_async(countdown=countdown)
+        else:
+            task.apply_async()
+    except Exception as e:
+        logger.warning(f'[Webhook] 작업 디스패치 실패: {e}')
 
-    @F.celery.task
-    def start():
-        if TaskWebhook.watch_thread is None:
-            TaskWebhook.watch_thread = threading.Thread(
-                target=TaskWebhook.watch_function, args=())
-            TaskWebhook.watch_thread.daemon = True
-            TaskWebhook.watch_thread.start()
-            logger.info('SHYNI WEBHOOK 중계 워커 대기')
 
-    @staticmethod
-    def watch_function():
+_drain_lock = threading.Lock()
+_drain_again = [False]
+
+
+@F.celery.task
+def dispatch_drain():
+    """웹훅 drain 디스패치 — 재생 대기열은 바로 비우고, 신규 항목
+    요약은 묶음 간격(설정)이 찼을 때만 보낸다.
+
+    종전 감시 루프(5초)가 하던 일을 이벤트 시점으로 옮긴 것이다.
+    요약이 아직 묶는 중이면, 간격이 차는 시각에 다시 확인하도록
+    예약(countdown)을 걸어 감시 없이도 묶음 단위를 보존한다.
+    drain이 도는 동안 새 이벤트가 오면, 끝낸 뒤 한 번 더 돈다
+    (동시 실행은 잠금으로 막아 요약 중복 전송을 방지한다)."""
+    if not _drain_lock.acquire(False):
+        _drain_again[0] = True
+        return
+    try:
         while True:
+            _drain_again[0] = False
             try:
                 drain_play_queue()
             except Exception as e:
                 logger.error(f'[Webhook] 재생 알림 처리 오류: {e}')
+            sent = False
             try:
-                flush_library_buffer()
+                sent = flush_library_buffer()
             except Exception as e:
                 logger.error(f'[Webhook] 신규 항목 요약 처리 오류: {e}')
-            time.sleep(WATCH_INTERVAL)
+            if _drain_again[0]:
+                continue
+            if not sent:
+                # 아직 묶는 중이면 간격이 차는 시각에 다시 확인하게 예약
+                try:
+                    buf = _read_json(LIB_BUFFER_KEY,
+                                     {'libs': {}, 'last_at': 0, 'dropped': 0})
+                    if buf.get('libs'):
+                        interval = (P.ModelSetting.get_int(
+                            'webhook_library_interval_min') or 5)
+                        remain = (max(1, interval) * 60
+                                  - (time.time() - (buf.get('last_at') or 0)))
+                        if remain > 0:
+                            _dispatch_async(dispatch_drain,
+                                            countdown=min(remain + 1, 3600))
+                except Exception as e:
+                    logger.error(f'[Webhook] 신규 항목 요약 예약 오류: {e}')
+            break
+    finally:
+        _drain_lock.release()
+
+
+class TaskWebhook:
+    @F.celery.task
+    def start():
+        # 감시 스레드는 0.9.10에서 걷어냈다 — 이벤트 시점 디스패치로
+        # 돈다. 시작 때는 이전 실행이 남긴 버퍼가 있으면 비우게
+        # drain을 한 번 건다.
+        _dispatch_async(dispatch_drain)
+        logger.info('SHYNI WEBHOOK 중계 워커 대기 (디스패치 방식)')

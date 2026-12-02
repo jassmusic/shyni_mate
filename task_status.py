@@ -4,7 +4,12 @@
 기존에는 웹 프로세스 안의 스레드가 계산해서, 계산(수십 초~100초) 중에는
 웹 전체가 무거워지고 ff 웹이 재시작되면 계산이 중간에 죽었다.
 이제 웹은 ModelSetting에 '계산 요청'만 남기고 저장된 결과만 읽으며,
-실제 계산은 이 워커의 감시 루프가 수행해 결과를 같은 자리에 저장한다.
+실제 계산은 워커가 수행해 결과를 같은 자리에 저장한다.
+
+0.9.10부터는 감시 루프가 없다 — 요청이 남는 순간 Celery 작업으로
+바로 넘기는(디스패치) 방식이다. 종전 감시 루프는 10초마다 상태를
+읽으며 요청이 오기를 기다렸고, 그 상시 읽기가 연결 풀을 갉아먹는
+원인 중 하나였다. 요청이 없으면 아무것도 읽지 않는다.
 
 상태 공유 키:
 - status_db_stats_cache : 계산 결과 {'at': 시각, 'data': {...}} (기존과 동일)
@@ -13,10 +18,10 @@
 - status_list_cache : 대시보드 목록 payload {'at': 시각, 'data': {...}}
 - status_list_state : 목록 재구축 상태 (위와 같은 형태)
 
-대시보드 목록 재구축도 이 워커가 전담한다 (2026-11-15 — 웹이 첫 접속 때
+대시보드 목록 재구축도 워커가 전담한다 (2026-11-15 — 웹이 첫 접속 때
 목록을 동기 재구축하느라 FF 웹(gevent 단일 루프)이 멈추던 문제의 수정).
-웹은 저장된 복사본을 즉시 보여 주고 재구축 요청만 남기며, 이 워커의 감시
-루프가 요청을 받아 목록을 새로 만들어 같은 자리에 저장한다.
+웹은 저장된 복사본을 즉시 보여 주고 재구축 요청만 남기며, 디스패치된
+워커 작업이 목록을 새로 만들어 같은 자리에 저장한다.
 """
 import json
 import threading
@@ -36,35 +41,50 @@ CACHE_KEY = 'status_db_stats_cache'
 LAST_ERROR_KEY = 'status_db_stats_last_error'
 LIST_STATE_KEY = 'status_list_state'
 LIST_CACHE_KEY = 'status_list_cache'
-WATCH_INTERVAL = 10
 REQUEST_EXPIRE = 15 * 60
 # 계산 중(busy)인 채로 이 시간(초)이 지나면 중단된 것으로 본다 — 정상 계산은
 # 2분을 넘기지 않는다. 계산 도중 ff가 재시작되면 busy가 영원히 남아 이후
 # 계산이 전부 막히던 문제(2026-11-11 실측)의 복구 기준이다.
 BUSY_EXPIRE = 10 * 60
-# 통계 캐시가 이보다 오래되면 워커가 주기적으로 다시 계산한다 — 대시보드를
-# 열 때마다 재계산을 트리거하던 기존 방식은 서버를 무겁게 만들었다.
+# 통계 캐시가 이보다 오래됐는데 대시보드가 열리면 그때 재계산을 요청한다
+# — 종전에는 워커 감시 루프가 나이만으로 스스로 계산했는데(아무도 안 봐도
+# 6시간마다 무거운 집계가 돌았다), 0.9.10부터는 열람이 트리거이다.
 # (스캔·비우기 완료 시에는 사건 트리거로 이미 재계산이 요청된다.)
 STATS_MAX_AGE = 6 * 3600
 
 
+_state_memo = {}
+_state_memo_at = 0.0
+
+
 def read_state():
+    # 짧은 메모 (2026-12-02 풀 고갈 대책) — 실행 중 잦은 상태 확인이
+    # 매번 연결 풀을 거치지 않게 한다. 감시 주기(10초)보다 짧게 잡아,
+    # 웹이 남긴 실행 요청은 다음 주기 확인 때 반드시 새로 읽는다.
+    global _state_memo, _state_memo_at
+    if _state_memo and time.time() - _state_memo_at < 2.0:
+        return dict(_state_memo)
     try:
         raw = P.ModelSetting.get(STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
-                return state
+                _state_memo = state
+                _state_memo_at = time.time()
+                return dict(state)
     except Exception:
         pass
-    return {}
+    return dict(_state_memo)
 
 
 def write_state(**kwargs):
-    state = read_state()
+    global _state_memo, _state_memo_at
+    state = dict(_state_memo) if _state_memo else read_state()
     state.update(kwargs)
     try:
         P.ModelSetting.set(STATE_KEY, json.dumps(state))
+        _state_memo = state
+        _state_memo_at = time.time()
     except Exception as e:
         logger.warning(f'[Status] 상태 저장 실패: {e}')
     return state
@@ -99,7 +119,18 @@ def clear_last_error():
 
 
 def request_stats(force=False):
-    """웹 프로세스가 계산을 요청한다 — 실제 계산은 워커가 수행한다.
+    """계산 요청을 남기고 곧바로 워커 작업을 디스패치한다 (0.9.10).
+
+    요청 기록 규칙은 _record_stats_request가 맡고, 실제 계산은
+    dispatch_stats 작업이 수행한다. 디스패치에 실패해도 요청은 남아
+    있어, 다음 요청이나 플러그인 시작 때의 점검이 이어서 처리한다."""
+    state = _record_stats_request(force=force)
+    _dispatch_async(dispatch_stats)
+    return state
+
+
+def _record_stats_request(force=False):
+    """웹 프로세스가 계산 요청만 남긴다 — 실제 계산은 워커가 수행한다.
 
     접수된 요청이 15분 이내면 중복 요청하지 않는다. 15분이 지나도 처리되지
     않은 요청은 워커 무응답으로 보고 다시 요청할 수 있게 하며, 그때까지 웹은
@@ -169,7 +200,14 @@ def write_list_state(**kwargs):
 
 
 def request_list_rebuild(force=False):
-    """웹 프로세스가 목록 재구축을 요청한다 — 실제 재구축은 워커가 수행한다.
+    """목록 재구축 요청을 남기고 곧바로 워커 작업을 디스패치한다 (0.9.10)."""
+    state = _record_list_request(force=force)
+    _dispatch_async(dispatch_list)
+    return state
+
+
+def _record_list_request(force=False):
+    """웹 프로세스가 목록 재구축 요청만 남긴다 — 실제 재구축은 워커가 수행한다.
 
     request_stats와 같은 중복 방지 규칙이다. 단 force(수동 새로고침)는
     대기 중인 요청이 있어도 새로 남긴다 — 사용자가 눌렀는데 낡은
@@ -202,9 +240,9 @@ def compute_list():
     목록 재구축(섹션 API·스캔 이력·건강·용량)은 수 초가 걸리고, 그중
     로그 파싱은 CPU 작업이라 웹 프로세스에서 하면 FF 웹 전체가 멈춘다.
     그래서 웹은 캐시만 읽고, 재구축은 이 워커가 수행해 결과를 저장한다.
-    실패해도 finished_at을 찍어 요청을 소진한다 — 찍지 않으면 감시
-    루프가 5초마다 실패하는 재구축을 반복하게 된다. 다음 대시보드
-    접속 때 다시 요청되므로, 실패가 영원히 남지는 않는다."""
+    실패해도 finished_at을 찍어 요청을 소진한다 — 찍지 않으면 요청이
+    남은 것으로 보여 다음 디스패치가 실패하는 재구축을 반복하게 된다.
+    다음 대시보드 접속 때 다시 요청되므로, 실패가 영원히 남지는 않는다."""
     t0 = time.time()
     req_at = read_list_state().get('requested_at') or 0
     write_list_state(busy=True, progress=0, started_at=t0, error=None)
@@ -270,25 +308,25 @@ def write_trash_cache(counts, at=None):
         logger.warning(f'[Status] 휴지통 개수 캐시 저장 실패: {e}')
 
 
-def _trash_counts_via_api():
-    """관리자 API로 라이브러리별 휴지통 개수 읽기. 실패하면 None.
-    라이브러리 목록은 compat API(섹션 목록)에서 얻는다 — Relay와 무관."""
+def _trash_counts_via_db():
+    """Relay DB로 라이브러리별 휴지통 개수 읽기 — COUNT 쿼리 한 번으로
+    끝난다. 실패하면 None. 개수만 세려고 휴지통 목록 전체를 API로
+    넘겨 읽는 경로는 두지 않는다 — 그 전수 조회가 shyni에 무리를
+    주는 근본 원인이었다 (2026-12-03 사용자 지적)."""
     try:
-        from .mod_status import ModuleStatus
-        sections, _err = ModuleStatus._sections()
-        if not sections:
-            return None
-        from . import shyni_admin
-        return shyni_admin.api_trash_counts([s['key'] for s in sections])
+        counts = db_support.trash_counts()
+        return counts if isinstance(counts, dict) else None
     except Exception as e:
-        logger.warning(f'[Status] 휴지통 개수 API 읽기 실패: {e}')
+        logger.warning(f'[Status] 휴지통 개수 DB 읽기 실패: {e}')
         return None
 
 
 def trash_counts_for_stats():
     """통계 계산용 휴지통 개수 — 설정 주기 안이면 캐시를 쓰고, 지났으면
-    새로 읽어 캐시에 넣는다. 주기가 0이면 매번 새로 읽는다.
-    관리자 API 우선, 실패하면 Relay로 폴백한다 (Step4)."""
+    Relay DB에서 새로 읽어 캐시에 넣는다. 주기가 0이면 매번 새로 읽는다.
+    DB 읽기가 실패하면 마지막 캐시를 그대로 쓴다 (시각은 갱신하지
+    않아 다음 계산 때 다시 읽기를 시도한다). 캐시조차 없으면 빈 dict —
+    개수를 세려고 API 전수 조회를 하는 경로는 없다 (0.9.10)."""
     try:
         hours = int(P.ModelSetting.get('base_trash_counts_refresh_hours') or 12)
     except Exception:
@@ -296,9 +334,12 @@ def trash_counts_for_stats():
     cache = read_trash_cache()
     if hours > 0 and cache and (time.time() - (cache.get('at') or 0) <= hours * 3600):
         return {int(k): v for k, v in cache['data'].items()}
-    counts = _trash_counts_via_api()
+    counts = _trash_counts_via_db()
     if counts is None:
-        counts = db_support.trash_counts()
+        if cache and cache.get('data'):
+            logger.info('[Status] 휴지통 개수 DB 읽기가 안 돼 마지막 캐시를 씁니다')
+            return {int(k): v for k, v in cache['data'].items()}
+        return {}
     write_trash_cache(counts)
     return counts
 
@@ -320,9 +361,12 @@ def refresh_trash_counts_async():
         if not _trash_refresh_lock.acquire(False):
             return
         try:
-            counts = _trash_counts_via_api()
+            counts = _trash_counts_via_db()
             if counts is None:
-                counts = db_support.trash_counts()
+                # 읽지 못했으면 마지막 캐시를 그대로 둔다 — 개수를
+                # 세려고 API 전수 조회를 하는 경로는 없다 (0.9.10)
+                logger.info('[Status] 휴지통 개수 DB 읽기가 안 돼 마지막 캐시를 유지합니다')
+                return
             write_trash_cache(counts)
             _trash_refresh_last[0] = time.time()
             logger.info('[Status] 휴지통 개수 캐시를 새로 읽었습니다')
@@ -353,7 +397,7 @@ def compute_stats():
     # Relay가 꺼져 있으면 계산하지 않는다 — 요청을 남기는 쪽(request_stats)
     # 에도 같은 확인이 있지만, 수정 전에 남겨진 요청이나 다른 경로의 요청이
     # 계산 단계까지 오는 경우를 막는다. 요청은 소진(finished_at) 처리해
-    # 감시 루프가 5초마다 다시 부르며 기록을 채우지 않게 한다.
+    # 디스패치가 다시 부르며 기록을 채우지 않게 한다.
     try:
         relay_on = db_support.db_ready()
     except Exception:
@@ -399,60 +443,78 @@ def compute_stats():
         _requeue_if_requested_during(req_at)
 
 
-class TaskStatus:
-    watch_thread = None
+def _dispatch_async(task):
+    """Celery 작업을 큐에 넣는다 — 실패해도 요청 기록은 남아 있어,
+    다음 요청이나 시작 점검이 이어서 처리한다."""
+    try:
+        task.apply_async()
+    except Exception as e:
+        logger.warning(f'[Status] 작업 디스패치 실패(요청은 남겨 둠): {e}')
 
+
+def _busy_expired(state):
+    """busy인데 시작 후 BUSY_EXPIRE가 지났으면 중단된 계산으로 보고 푼다.
+
+    계산하던 프로세스가 재시작 등으로 사라진 경우다 (재부팅 후에도
+    작업이 이어져야 한다는 원칙). 풀었으면 True."""
+    if not state.get('busy'):
+        return False
+    started_at = state.get('started_at') or 0
+    if started_at and time.time() - started_at > BUSY_EXPIRE:
+        return True
+    return False
+
+
+@F.celery.task
+def dispatch_stats():
+    """통계 계산 디스패치 — 요청이 남아 있으면 계산하고, 계산 중에
+    새 요청이 들어왔으면 이어서 다시 계산한다 (최대 3회 연속).
+
+    종전 감시 루프가 하던 일(요청 확인·busy 만료 복구)을 요청 시점에
+    하는 것으로, 요청이 없으면 아무것도 읽지 않고 끝난다."""
+    try:
+        for _ in range(3):
+            state = read_state()
+            if state.get('busy'):
+                if _busy_expired(state):
+                    logger.warning('[Status] 중단된 통계 계산 감지 — busy를 풀고 다시 계산합니다')
+                    write_state(busy=False, progress=0)
+                else:
+                    return
+            state = read_state()
+            if (state.get('requested_at') or 0) <= (state.get('finished_at') or 0):
+                return
+            compute_stats()
+    except Exception as e:
+        logger.error(f'[Status] 통계 디스패치 오류: {e}')
+
+
+@F.celery.task
+def dispatch_list():
+    """목록 재구축 디스패치 — dispatch_stats와 같은 규칙이다."""
+    try:
+        for _ in range(3):
+            state = read_list_state()
+            if state.get('busy'):
+                if _busy_expired(state):
+                    logger.warning('[Status] 중단된 목록 재구축 감지 — busy를 풀고 다시 만듭니다')
+                    write_list_state(busy=False, progress=0)
+                else:
+                    return
+            state = read_list_state()
+            if (state.get('requested_at') or 0) <= (state.get('finished_at') or 0):
+                return
+            compute_list()
+    except Exception as e:
+        logger.error(f'[Status] 목록 디스패치 오류: {e}')
+
+
+class TaskStatus:
     @F.celery.task
     def start():
-        if TaskStatus.watch_thread is None:
-            TaskStatus.watch_thread = threading.Thread(
-                target=TaskStatus.watch_function, args=())
-            TaskStatus.watch_thread.daemon = True
-            TaskStatus.watch_thread.start()
-            logger.info('SHYNI STATUS 통계 워커 대기')
-
-    @staticmethod
-    def watch_function():
-        while True:
-            try:
-                state = read_state()
-                # busy인데 시작 후 BUSY_EXPIRE가 지났으면, 계산하던 프로세스가
-                # 재시작 등으로 사라진 것이다 — busy를 풀어 남은 요청이 다시
-                # 계산되게 한다 (재부팅 후에도 작업이 이어져야 한다는 원칙).
-                if state.get('busy'):
-                    started_at = state.get('started_at') or 0
-                    if started_at and time.time() - started_at > BUSY_EXPIRE:
-                        logger.warning('[Status] 중단된 통계 계산 감지 — busy를 풀고 다시 계산합니다')
-                        state = write_state(busy=False, progress=0)
-                requested_at = state.get('requested_at') or 0
-                finished_at = state.get('finished_at') or 0
-                if requested_at > finished_at and not state.get('busy'):
-                    compute_stats()
-                else:
-                    # 주기 재계산 — 대시보드를 열 때마다 트리거하던 기존
-                    # 방식 대신, 워커가 캐시 나이를 보고 스스로 계산한다.
-                    # Relay가 꺼져 있으면 계산해도 실패하므로 요청하지 않는다.
-                    age = _stats_cache_age()
-                    if age is not None and age >= STATS_MAX_AGE \
-                            and not state.get('busy') \
-                            and not (requested_at > finished_at):
-                        try:
-                            if db_support.db_ready():
-                                request_stats()
-                        except Exception:
-                            pass
-                # 대시보드 목록 재구축 — 웹이 남긴 요청을 받아 처리한다
-                # (통계 계산과 같은 busy 만료·요청 소진 규칙).
-                list_state = read_list_state()
-                if list_state.get('busy'):
-                    started_at = list_state.get('started_at') or 0
-                    if started_at and time.time() - started_at > BUSY_EXPIRE:
-                        logger.warning('[Status] 중단된 목록 재구축 감지 — busy를 풀고 다시 만듭니다')
-                        list_state = write_list_state(busy=False, progress=0)
-                list_requested = list_state.get('requested_at') or 0
-                list_finished = list_state.get('finished_at') or 0
-                if list_requested > list_finished and not list_state.get('busy'):
-                    compute_list()
-            except Exception as e:
-                logger.error(f'[Status] 통계 워커 오류: {e}')
-            time.sleep(WATCH_INTERVAL)
+        # 감시 스레드는 0.9.10에서 걷어냈다. 시작 때는 이전 실행이
+        # 남긴 요청이 있으면 이어서 처리하게 디스패치만 한 번 건다
+        # (남은 요청이 없으면 디스패치 작업은 읽고 바로 끝난다).
+        _dispatch_async(dispatch_stats)
+        _dispatch_async(dispatch_list)
+        logger.info('SHYNI STATUS 통계 워커 대기 (디스패치 방식)')

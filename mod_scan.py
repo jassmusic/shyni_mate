@@ -32,18 +32,10 @@ class ModuleScan(PluginModuleBase):
             # 기다리는 동기 방식으로 진행한다.
             f"{self.name}_vfs_use_async": "True",
             f"{self.name}_probe_timeout_sec": "60",
-            f"{self.name}_analyze_wait_min": "5",
             f"{self.name}_analyze_fail_min": "60",
-            # 진행 중 표시 고착 정리 — 작업 번호를 받지 못했거나 비우기 도중
-            # 재시작되는 등 확인할 방법이 없을 때 이 시간이 지나면 '중단됨'으로
-            # 정리한다. 0이면 끈다 (값 읽기는 대시보드 쪽에서 한다)
-            f"{self.name}_stuck_timeout_min": "30",
-            # 시간 제한 탭(스캔 설정)의 입력 칸 — 키는 고급 설정 시절의 base_ 이름을
-            # 그대로 쓴다 (DB 값과 shyni_backend.timeout_sec이 이 키를 읽는다)
-            "base_timeout_query": "15",
-            "base_timeout_send": "30",
-            "base_timeout_poll": "15",
-            "base_timeout_callback": "10",
+            # VFS 새로고침 RC 시간 제한만 설정으로 남긴다 (주기적 스캔도
+            # 함께 쓰는 값). 나머지 통신 시간 제한은 코드 고정값이다
+            # (0.9.10 — shyni_backend.timeout_sec과 model_scan의 콜백 10초)
             "base_timeout_vfs_rc": "600",
             f"{self.name}_manual_target": "",
             f"{self.name}_filecheck_thread_interval": "60",
@@ -52,10 +44,6 @@ class ModuleScan(PluginModuleBase):
             f"{self.name}_use_vfs_refresh": "False",
             f"{self.name}_vfs_change_rule": "/mnt/gds2/GDRIVE|/GDRIVE|172.17.0.1:5574",
             f"{self.name}_shyni_use": "True",
-            f"{self.name}_io_yield_use": "True",
-            f"{self.name}_io_yield_threshold": "40",
-            f"{self.name}_mem_yield_use": "False",
-            f"{self.name}_mem_yield_threshold": "2048",
             f"{self.name}_shyni_path_rule": "",
             f"{self.name}_trash_schedule_anchors": "",
         }

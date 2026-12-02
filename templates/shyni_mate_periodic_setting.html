@@ -14,7 +14,6 @@
 <form id='setting'>
   <div class="tab-content" id="nav-tabContent">
     {{ macros.m_tab_content_start('job', true) }}
-  {{ macros.setting_input_int('periodic_stuck_timeout_min', '진행 중 표시 정리 시간', min=0, value=arg['periodic_stuck_timeout_min'], desc=['기본값 30분 · 단위: 분', '주기적 스캔이 진행 중인데, 스캔을 보냈는데 작업 번호를 받지 못했거나 실행 중에 다시 시작되는 등 진행 상태를 확인할 방법이 없을 때, 이 시간이 지나면 대시보드의 진행 중 표시를 중단됨으로 정리합니다.', '화면 표시만 정리하는 것으로, shyni에서 실제 작업이 계속 돌고 있다면 멈추지 않습니다.', '작업 기록이 사라진 경우에는 시간과 무관하게 바로 정리합니다.', '0으로 두면 이 기능을 끕니다.']) }}
   {{ macros.setting_input_int('periodic_vfs_timeout_min', '새로고침 진행 확인 시간', min=0, value=arg['periodic_vfs_timeout_min'], desc=['기본값 30분 · 단위: 분', '새로고침 진행 중인 작업이 아닌, rclone이 응답하지 않거나 연결이 끊기는 등 새로고침 상태를 확인할 수 없는 상황이 이 시간만큼 계속되면 실패로 정리합니다.', '0으로 두면 메이트가 임의로 끝내지 않습니다. 상대가 끝났거나 실패했다고 답하거나, 직접 취소할 때까지 계속 기다립니다.']) }}
   {{ macros.setting_checkbox('periodic_vfs_use_async', 'VFS 비동기 사용', value=arg['periodic_vfs_use_async'], desc=['기본값: 켜짐', '켜면 새로고침 작업을 걸어 두고, 완료를 확인하면서 기다립니다. 끄면 새로고침이 끝날 때까지 기다리는 동기 방식으로 진행합니다.', '비동기 방식으로 새로고침이 반복해서 실패하면, 끄고 동기 방식으로 사용해 보세요.']) }}
   {{ macros.setting_input_int('periodic_scan_timeout_min', '스캔 진행 확인 시간', min=0, value=arg['periodic_scan_timeout_min'], desc=['기본값 30분 · 단위: 분', '스캔 진행 중인 작업이 아닌, shyni 서버가 응답하지 않거나 연결이 끊기는 등 스캔 상태를 확인할 수 없는 상황이 이 시간만큼 계속되면 실패로 정리합니다.', 'shyni에서 스캔이 진행되고 있지 않은 것으로 확인되는 상황이 이 시간만큼 계속되어도 실패로 정리합니다.', '0으로 두면 메이트가 임의로 끝내지 않습니다. 상대가 끝났거나 실패했다고 답하거나, 직접 취소할 때까지 계속 기다립니다.']) }}

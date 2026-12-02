@@ -342,18 +342,6 @@ def api_trash_file_entries(library_id):
     return out
 
 
-def api_trash_counts(library_ids):
-    """라이브러리별 휴지통 파일 수 {library_id: count} (API).
-    한 라이브러리라도 실패하면 None (전체 실패로 보고 Relay 폴백)."""
-    counts = {}
-    for lib_id in library_ids:
-        items = api_trash_list(lib_id)
-        if items is None:
-            return None
-        counts[int(lib_id)] = len(items)
-    return counts
-
-
 def api_empty_trash(library_id, part_ids=None, timeout=600):
     """POST /libraries/{id}/empty_trash — 휴지통 비우기 (관리자 세션).
 

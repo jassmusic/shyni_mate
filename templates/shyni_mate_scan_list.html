@@ -88,7 +88,7 @@
 <script type="text/javascript">
 var last_list_option = {{ (arg['scan_item_last_list_option'] or '')|tojson }};
 var shyni_url = "{{arg['base_shyni_url']}}";
-var analyze_wait_min = parseInt("{{arg['scan_analyze_wait_min'] or '5'}}", 10);
+var analyze_wait_min = 5; // 코드 고정값 (서버 판정과 동일 — 0.9.10)
 if (isNaN(analyze_wait_min)) analyze_wait_min = 0;
 
 // 분석중 판정 — 서버 분류(ModelScanItem.analyze_overdue_condition)와 같은 기준:

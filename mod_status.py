@@ -836,25 +836,15 @@ class ModuleStatus(PluginModuleBase):
         return res.json()
 
     # ---------- 실행 중 작업 상태 갱신 ----------
+    # 진행 중 표시 고착 정리의 시간 제한(분) — 코드 고정값 (0.9.10).
+    # 종전에는 scan·periodic·trash 세 설정이 모두 기본값 30으로 따로
+    # 있어, 같은 판정에 값만 세 개였다. 하나로 합쳤다.
+    STUCK_TIMEOUT_MIN = 30
+
     @staticmethod
     def _stuck_timeout_min(record):
-        """진행 중 표시의 시간 제한(분) — 기록의 source별로 설정을 읽는다.
-
-        source가 'periodic'이면 periodic_stuck_timeout_min, 'trash'이면
-        trash_stuck_timeout_min, 없거나 그 외면 scan_stuck_timeout_min을
-        읽는다. 설정이 비어 get_int이 None을 돌려주면 기본값 30분을 쓴다.
-        0이면 시간 제한을 끈다.
-        """
-        source = (record or {}).get('source')
-        key = {'periodic': 'periodic_stuck_timeout_min',
-               'trash': 'trash_stuck_timeout_min'}.get(source, 'scan_stuck_timeout_min')
-        try:
-            val = P.ModelSetting.get_int(key)
-        except Exception:
-            val = None
-        if val is None:
-            return 30
-        return val
+        """진행 중 표시의 시간 제한(분) — 기록 종류와 무관하게 고정값."""
+        return ModuleStatus.STUCK_TIMEOUT_MIN
 
     @staticmethod
     def _vfs_timeout_min(source=None):
@@ -2262,7 +2252,8 @@ class ModuleStatus(PluginModuleBase):
         Relay가 꺼져 있어도 이전에 저장된 결과는 보여 준다 — 화면에
         '마지막 Relay 연결시 ... 이전 데이터' 문구와 함께 표시한다 (1-1a)."""
         from .db_support import db_ready
-        from .task_status import read_state, request_stats, read_last_error
+        from .task_status import (read_state, request_stats, read_last_error,
+                                  STATS_MAX_AGE)
         cls = type(self)
         relay_off = not db_ready()
         try:
@@ -2304,9 +2295,13 @@ class ModuleStatus(PluginModuleBase):
                                                     'failed': failed}
             # 낡은 캐시라도 대시보드를 열 때마다 재계산을 트리거하지 않는다.
             # 재계산은 17초짜리 무거운 DB 집계(2026-11-15 실측)라, 열 때마다
-            # 돌리면 서버가 무거워진다. 재계산은 스캔·비우기 완료 같은
-            # 사건과 워커의 주기 검사(6시간)가 맡는다 — 대시보드는 저장된
-            # 결과를 보여 주는 데 집중한다.
+            # 돌리면 서버가 무거워진다. 단, 캐시가 6시간(STATS_MAX_AGE)을
+            # 넘겼으면 여는 김에 한 번 요청한다 — 종전에는 워커 감시 루프가
+            # 나이만으로 스스로 계산했는데(아무도 안 봐도 돌았다), 0.9.10
+            # 부터는 열람이 트리거이다. 스캔·비우기 완료 같은 사건에서는
+            # 그쪽이 이미 요청을 남긴다.
+            if cached_at and (time.time() - cached_at >= STATS_MAX_AGE):
+                request_stats()
             return cached, False, {'relay_off': False, 'at': cached_at,
                                    'failed': failed}
         request_stats()

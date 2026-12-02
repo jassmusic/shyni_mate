@@ -121,27 +121,27 @@ class ModelScanItem(ModelBase):
             self.flag_filecheck = True
         elif status == 'SCANNING':
             self.process_start_time = datetime.now()
-        if self.status.startswith('FINISH_'):
+        finished = self.status.startswith('FINISH_')
+        if finished:
             self.completed_time = datetime.now()
+        # 저장을 먼저 한다 (0.9.10 순서 교정) — 종전에는 완료 콜백을
+        # 먼저 보내 콜백 상대가 매달리면 저장까지 함께 묶였다
+        # (2026-12-01 NAS 실측, 약 20분). 콜백은 저장 뒤에 보낸다.
+        if save:
+            self.save()
+        if finished:
             if self.callback_id != None and self.callback_url != None:
                 try:
                     # 콜백 상대가 응답하지 않아도 처리가 멈추지 않게 시간 제한을 둔다
                     # (제한이 없던 시절 파일체크 주기 전체가 멈춘 전례 — 2026-11-11)
-                    # 시간은 고급 설정 base_timeout_callback (기본 10초)
+                    # 시간은 코드 고정값 10초 (0.9.10 — 종전에는 고급 설정
+                    # base_timeout_callback을 읽었다)
                     cb_timeout = 10
-                    try:
-                        _v = P.ModelSetting.get_int('base_timeout_callback')
-                        if _v and _v > 0:
-                            cb_timeout = _v
-                    except Exception:
-                        pass
                     ret = requests.post(self.callback_url, data=self.as_dict(), timeout=cb_timeout).text
                     logger.debug(f'scan callback : {ret}')
                 except Exception as e:
                     logger.error(f'Exception:{str(e)}')
                     #logger.error(traceback.format_exc())
-        if save:
-            self.save()
 
 
     @classmethod
@@ -178,7 +178,7 @@ class ModelScanItem(ModelBase):
 
     @classmethod
     def analyze_overdue_condition(cls, wait_min=None, now=None):
-        """analyze 대기 시간(scan_analyze_wait_min)을 넘겨 실행 중인 항목을 가르는 조건.
+        """analyze 대기 시간(고정 5분)을 넘겨 실행 중인 항목을 가르는 조건.
 
         동시 스캔 수 게이트 제외(task_scan.running_shyni_count)와 스캔 목록의
         '분석중' 표시 분류가 이 조건 하나를 공유한다 (기준이 갈라지지 않게).
@@ -204,22 +204,18 @@ class ModelScanItem(ModelBase):
                                 not_(cls.shyni_job_id.like('refresh-scan:%')))
         return and_(started, not_refresh_wait)
 
+    # analyze 대기 시간(분) — 코드 고정값 (0.9.10에서 설정에서 내렸다).
+    # 이 시간 이상 분석 중인 항목은 동시 스캔 수에서 제외하고 목록에
+    # '분석중'으로 분류한다. 실패 확정은 별도 설정(scan_analyze_fail_min)이
+    # 맡는다 — 두 판정을 한 값으로 합치면 밤중 긴 분석(실측 평균 27분)이
+    # 실패로 확정되거나, 반대로 게이트가 한 시간 가까이 막혀 둘 다 쓸 수
+    # 없어, 대기 쪽만 고정값으로 내린 것이다.
+    ANALYZE_WAIT_MIN = 5
+
     @classmethod
     def analyze_wait_min_cached(cls):
-        """analyze 대기 시간 설정을 30초 캐시로 읽는다. 읽기에 실패하면
-        캐시하지 않고 0(기능 끔에 준하는 값)을 돌려줘 화면 조회를 멈추지 않는다."""
-        hit = _setting_cache.get('scan_analyze_wait_min')
-        now_ts = _time.time()
-        if hit is not None and now_ts - hit[1] < 30:
-            return hit[0]
-        try:
-            val = P.ModelSetting.get_int('scan_analyze_wait_min')
-        except Exception:
-            val = None
-        if val is None:
-            return 0
-        _setting_cache['scan_analyze_wait_min'] = (val, now_ts)
-        return val
+        """analyze 대기 시간(분) — 고정값. 이름은 호출부 호환을 위해 유지."""
+        return cls.ANALYZE_WAIT_MIN
 
     @classmethod
     def is_analyze_overdue(cls, item, wait_min=None, now=None):

@@ -12,6 +12,8 @@ from .extensions import (rc_job_status, rc_job_stop, rc_server_by_addr,
 from .model_periodic import ModelPeriodicItem
 from .mod_status import ModuleStatus
 from .setup import *
+from .setting_io import forget as _setting_forget
+from .setting_io import get_cached
 from .shyni_backend import ShyniBackend
 
 name = 'periodic'
@@ -480,9 +482,18 @@ def scan_summary_text(stats, relay_total=None):
     return ' · '.join(parts)
 
 
+def forget_jobs_cache():
+    """작업 목록 캐시를 비운다 — 설정 화면 저장 직후 호출해 바로 반영한다."""
+    _setting_forget(JOBS_KEY)
+
+
 def get_jobs():
-    """ModelSetting에 저장된 주기 작업 목록."""
-    raw = P.ModelSetting.get(JOBS_KEY)
+    """ModelSetting에 저장된 주기 작업 목록.
+
+    5초 캐시로 읽는다 (2026-12-02 풀 고갈 대책) — 틱·실행·화면이
+    부를 때마다 풀을 거치면 그 자체가 압박이 된다. 설정 화면의
+    저장은 forget_jobs_cache로 캐시를 비워 바로 반영한다."""
+    raw = get_cached(JOBS_KEY, ttl=5.0)
     if raw:
         try:
             data = json.loads(raw)

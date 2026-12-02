@@ -11,7 +11,8 @@ from .task_periodic import (DASHBOARD_JOB_IDX, LIBRARY_BUSY_MESSAGE,
                             _same_library_busy, add_pending_entry,
                             annotate_total_labels, cancel_pending_entry,
                             cleanup_pending_on_load, clear_start_error,
-                            current_scan_progress, fail_start, get_currents,
+                            current_scan_progress, fail_start,
+                            forget_jobs_cache, get_currents,
                             get_jobs, get_last_start_error,
                             get_pending_entries, is_job_pending,
                             is_library_pending,
@@ -137,9 +138,6 @@ class ModulePeriodic(PluginModuleBase):
             f'{self.name}_jobs': '[]',
             f'{self.name}_db_delete_day': '30',
             f'{self.name}_db_auto_delete': 'True',
-            # 진행 중 표시 정리 시간(분) — 진행 상태를 확인할 방법이 없을 때
-            # 이 시간이 지나면 '중단됨'으로 정리한다. 0이면 끈다 (기본값 30)
-            f'{self.name}_stuck_timeout_min': '30',
             # 새로고침 진행 확인 시간(분) — 라이브러리 새로고침이 끝나기를
             # 기다린다. 진행 중이면 계속 기다리고, 새로고침 상태를 확인할
             # 수 없는 상황이 이 시간만큼 계속되면 실패로 정리한다.
@@ -428,6 +426,7 @@ class ModulePeriodic(PluginModuleBase):
                     update_current_job_idx(cur.get('claim_id'), new_idx)
             self.sched_remove_all()
             P.ModelSetting.set('periodic_jobs', json.dumps(cleaned, ensure_ascii=False))
+            forget_jobs_cache()
             self.start()
             logger.info(f"[Periodic] 작업 저장: {len(cleaned)}개 — "
                         f"{[(j['name'], j['kind'], j['cron'], j['use']) for j in cleaned]}")

@@ -73,9 +73,10 @@ class ModuleBase(PluginModuleBase):
             f'{self.name}_db_user' : 'shyni_ro',
             f'{self.name}_db_password' : '',
             f'{self.name}_db_ok_hash' : '',
-            # 시간 제한(base_timeout_*) 기본값은 스캔 모듈(mod_scan.py)의
-            # db_default에 한 곳으로 모았다 — 두 곳에 두면 한쪽만 바뀌는
-            # 함정이 된다.
+            # VFS 새로고침 RC 시간 제한(base_timeout_vfs_rc)의 기본값은
+            # 스캔 모듈(mod_scan.py)의 db_default에 한 곳으로 모았다 —
+            # 두 곳에 두면 한쪽만 바뀌는 함정이 된다. 나머지 통신 시간
+            # 제한은 코드 고정값이다 (0.9.10).
             # 현황·건강도 — 휴지통 개수 자동 갱신 주기 (시간). 0이면 통계 때마다 읽는다
             f'{self.name}_trash_counts_refresh_hours' : '12',
             # 라이브러리 동시 스캔 수 (기본 설정 기타 탭) — db_default에 없으면
