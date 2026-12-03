@@ -28,10 +28,6 @@
       {{ macros.setting_checkbox('scan_shyni_use', 'Shyni 연동 사용', value=arg['scan_shyni_use'], desc=['켜 두시면 목록에 올라온 항목을 shyni로 전송해 처리합니다.', '끄면 준비 중인 항목은 보류가 됩니다. 다시 켜도 자동으로 처리되지 않으니, 스캔 목록에서 보류를 해제해 주세요.', '파일 대기 시간과 샤이니 경로 매핑은 기본 설정의 스캔 전역 설정에서 정합니다.']) }}
       {{ macros.m_hr() }}
 
-      {{ macros.m_hr() }}
-
-      {{ macros.m_hr() }}
-
       {{ macros.setting_input_int('scan_probe_timeout_sec', '반영 여부 확인 제한 시간', value=arg['scan_probe_timeout_sec'], desc=['기본값 60초 · 단위: 초', '반영 여부 확인은 리셋한 항목을 다시 처리할 때만 전송 전에 합니다. 일반 항목은 확인 없이 바로 전송합니다.', '이미 라이브러리에 반영돼 있는지 shyni에 확인하는 조회가 끝날 때까지 기다리는 최대 시간입니다. 이 조회는 환경에 따라 수십 초 이상 걸릴 수 있습니다.']) }}
       {{ macros.setting_input_int('scan_analyze_fail_min', 'analyze 후 대기 시간', value=arg['scan_analyze_fail_min'], desc=['기본값 60분 · 단위: 분', '스캔이 시작된 뒤 이 시간 이상 끝나지 않는 항목은 실패로 확정합니다. analyze 단계에서 멈춘 스캔이 분석중으로 계속 쌓이는 것을 방지합니다.', '실패로 확정된 항목은 shyni에서 나중에 끝나도 실패로 남습니다. 다시 처리하려면 스캔 목록에서 리셋해 주세요. 0으로 두면 이 기능을 끕니다.']) }}
       {{ macros.m_hr() }}
