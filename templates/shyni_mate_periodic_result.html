@@ -529,7 +529,11 @@ function renderDetail(d) {
     }
     str += '<div><strong>집계</strong> — ' + aggTxt + '</div>';
   } else if (d.status == 'running') {
-    str += '<div style="color:#888">스캔이 끝나면 집계가 표시됩니다.</div>';
+    if (d.action == 'refresh') {
+      str += '<div style="color:#888">새로고침이 진행 중입니다. 이 작업은 새로고침만 해서 집계가 없습니다.</div>';
+    } else {
+      str += '<div style="color:#888">스캔이 끝나면 집계가 표시됩니다.</div>';
+    }
   } else if (d.status == 'cancelled' || d.status == 'skipped') {
     // 건너뛰거나 취소된 행은 집계 줄을 빼고, 아래 메시지 줄이 사유를 전한다.
   } else if (d.scan_duration == null) {
@@ -559,7 +563,11 @@ function renderDetail(d) {
   // 대신 그 사유를 보여준다 (끝난 행에만 적용 — 실행 중에는 스캔이 아직
   // 안 끝났을 수 있다).
   if (d.status == 'running' && d.db_ready !== false) {
-    str += '<span style="color:#888">스캔이 끝나면 목록이 표시됩니다.</span>';
+    if (d.action == 'refresh') {
+      str += '<span style="color:#888">새로고침이 진행 중입니다. 이 작업은 새로고침만 해서 파일 목록이 없습니다.</span>';
+    } else {
+      str += '<span style="color:#888">스캔이 끝나면 목록이 표시됩니다.</span>';
+    }
   } else if (d.append_total == null) {
     if (d.status != 'running' && d.scan_duration == null) {
       str += '<span style="color:#888">스캔이 실행되지 않아 목록이 없습니다.</span>';

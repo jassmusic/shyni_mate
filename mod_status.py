@@ -875,6 +875,27 @@ class ModuleStatus(PluginModuleBase):
             return False
         return bool(started_ts) and time.time() - started_ts > minutes * 60
 
+    @staticmethod
+    def _runner_alive(source, key):
+        """주기적·휴지통 실행 흐름이 이 섹션을 아직 들고 있으면 True.
+        실행 흐름이 살아 있으면 정리는 그쪽 몫이다 — 실행 흐름은
+        새로고침이 도는 동안 기한을 연장하며 기다린다."""
+        if source not in ('periodic', 'trash'):
+            return False
+        cur_key = ('trash_current' if source == 'trash'
+                   else 'periodic_current')
+        try:
+            raw_cur = P.ModelSetting.get(cur_key)
+            curs = json.loads(raw_cur) if raw_cur else None
+        except Exception:
+            return False
+        if isinstance(curs, dict):
+            curs = [curs]
+        return any(isinstance(c, dict)
+                   and c.get('stage') != 'waiting'
+                   and str(c.get('section_key')) == str(key)
+                   for c in (curs or []))
+
     @classmethod
     def _refresh_state(cls, key, state):
         # classmethod — 워커의 목록 재구축(build_list_data)에서도 쓴다.
@@ -935,11 +956,16 @@ class ModuleStatus(PluginModuleBase):
                 except Exception:
                     pass
             if vfs.get('status') == 'running' and cls._started_over_min(
-                    vfs, cls._vfs_timeout_min(vfs.get('source'))):
+                    vfs, cls._vfs_timeout_min(vfs.get('source'))) \
+                    and not cls._runner_alive(vfs.get('source'), key):
                 # 새로고침 진행 확인 시간 초과 — 대시보드 새로고침만은
                 # 여기가 아니면 기한이 없어 계속 진행 중으로 남는다.
-                # 새로고침 후 스캔은 실행 스레드도 같은 기한을 보지만,
-                # 이력 행 끝내기는 한 번만 되게 돼 있어 겹쳐도 괜찮다.
+                # 주기적·휴지통 실행 흐름이 아직 들고 있는 경우는
+                # 제외한다 — 실행 흐름은 새로고침이 도는 동안 기한을
+                # 연장하며 기다리므로, 대시보드가 먼저 실패로 찍으면
+                # 실제로는 도는 중인 새로고침이 실패로 남는다
+                # (2026-12-04 외국 가수 사례). 실행 흐름이 사라진
+                # 뒤에야 이 정리가 의미를 갖는다.
                 vfs['status'] = 'failed'
                 vfs['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                 vfs['error'] = 'VFS 새로고침이 진행 확인 시간 안에 끝나지 않았습니다.'
@@ -962,21 +988,7 @@ class ModuleStatus(PluginModuleBase):
             from .extensions import sync_pid_state
             if sync_pid_state(vfs.get('pid')) == 'gone':
                 source = vfs.get('source')
-                alive = False
-                if source in ('periodic', 'trash'):
-                    cur_key = ('trash_current' if source == 'trash'
-                               else 'periodic_current')
-                    try:
-                        raw_cur = P.ModelSetting.get(cur_key)
-                        curs = json.loads(raw_cur) if raw_cur else None
-                        if isinstance(curs, dict):
-                            curs = [curs]
-                        alive = any(isinstance(c, dict)
-                                    and c.get('stage') != 'waiting'
-                                    and str(c.get('section_key')) == str(key)
-                                    for c in (curs or []))
-                    except Exception:
-                        alive = False
+                alive = cls._runner_alive(source, key)
                 if not alive and cls._started_over_min(
                         vfs, cls._vfs_timeout_min(source)):
                     vfs['status'] = 'interrupted'
