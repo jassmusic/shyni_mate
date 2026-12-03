@@ -49,7 +49,8 @@ class Task:
         """주기 수면(초) — 설정값이 비면 None이 와서 스레드가 죽으므로
         기본값(60초)으로 채우고 최소 5초는 쉰다."""
         try:
-            return max(P.ModelSetting.get_int(f"{name}_filecheck_thread_interval") or 60, 5)
+            from .setting_io import get_int_direct
+            return max(get_int_direct(f"{name}_filecheck_thread_interval") or 60, 5)
         except Exception:
             return 60
 
@@ -196,12 +197,15 @@ class Task:
         ready_count = ModelScanItem.count_by_status('READY')
         items = (ModelScanItem.get_list_by_status('READY')
                  if ready_count > 0 else [])
-        max_scan_count = max(P.ModelSetting.get_int('scan_max_scan_count') or 2, 1)
+        from .setting_io import get_bool_direct, get_int_direct
+        max_scan_count = max(get_int_direct('scan_max_scan_count') or 2, 1)
         # 연동·새로고침 사용 여부는 주기당 한 번만 읽는다 — 항목마다
         # 읽으면 수백 건 주기에서 연결 풀 호출이 그만큼 늘어난다
-        # (2026-12-02 풀 고갈 대책).
-        shyni_use = P.ModelSetting.get_bool('scan_shyni_use')
-        use_vfs_refresh = P.ModelSetting.get_bool('scan_use_vfs_refresh')
+        # (2026-12-02 풀 고갈 대책). 읽기는 setting_io 직접 읽기 —
+        # 프레임워크 get은 호출마다 app_context를 새로 열어 중첩된다
+        # (0.9.11).
+        shyni_use = get_bool_direct('scan_shyni_use')
+        use_vfs_refresh = get_bool_direct('scan_use_vfs_refresh')
         running = Task.running_shyni_count()
         assembling = Task.assembling_shyni_count()
         # 정말 한가한 주기인지 — 실행 중 항목이 있으면 확인 주기가

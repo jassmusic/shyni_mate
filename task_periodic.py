@@ -12,7 +12,7 @@ from .extensions import (rc_job_status, rc_job_stop, rc_server_by_addr,
 from .model_periodic import ModelPeriodicItem
 from .mod_status import ModuleStatus
 from .setup import *
-from .setting_io import forget as _setting_forget
+from .setting_io import forget as _setting_forget, get_direct, get_int_direct
 from .setting_io import get_cached
 from .shyni_backend import ShyniBackend
 
@@ -524,7 +524,7 @@ def _parse_currents(raw):
 
 def get_currents():
     """지금 돌고 있는 주기적 스캔 진행 상태 목록 (claim_id 순)."""
-    return _parse_currents(P.ModelSetting.get(CURRENT_KEY))
+    return _parse_currents(get_direct(CURRENT_KEY))
 
 
 def _save_currents(curs):
@@ -604,7 +604,7 @@ def _parse_pending(raw):
 
 def _read_pending_raw():
     try:
-        return _parse_pending(P.ModelSetting.get(PENDING_KEY))
+        return _parse_pending(get_direct(PENDING_KEY))
     except Exception:
         return []
 
@@ -839,7 +839,7 @@ def _max_wait_min():
     """작업 시작 대기 시간(분) — 설정값, 없거나 숫자가 아니면 기본 360분.
     음수는 기본값으로 취급한다. 0이면 기다리지 않는다."""
     try:
-        val = P.ModelSetting.get_int(MAX_WAIT_KEY)
+        val = get_int_direct(MAX_WAIT_KEY)
     except Exception:
         val = None
     if val is None or val < 0:
@@ -852,7 +852,7 @@ def _vfs_timeout_sec():
     없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
     0이면 제한 없음(None)을 돌려준다."""
     try:
-        val = P.ModelSetting.get_int(VFS_TIMEOUT_KEY)
+        val = get_int_direct(VFS_TIMEOUT_KEY)
     except Exception:
         val = None
     if val is None or val < 0:
@@ -875,7 +875,7 @@ def _vfs_chunk_sec():
 def _vfs_use_async():
     """VFS 비동기 사용 여부 — 설정이 없으면 기본값(켜짐)으로 본다."""
     try:
-        v = P.ModelSetting.get(VFS_ASYNC_KEY)
+        v = get_direct(VFS_ASYNC_KEY)
     except Exception:
         v = None
     if v is None:
@@ -888,7 +888,7 @@ def _scan_timeout_sec():
     없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
     0이면 제한 없음(None)을 돌려준다."""
     try:
-        val = P.ModelSetting.get_int(SCAN_TIMEOUT_KEY)
+        val = get_int_direct(SCAN_TIMEOUT_KEY)
     except Exception:
         val = None
     if val is None or val < 0:
@@ -1230,7 +1230,7 @@ def clear_start_error():
 
 def get_last_start_error(max_age_sec=START_ERROR_MAX_AGE_SEC):
     """가장 최근 시작 오류 — 없거나 깨졌거나 오래됐으면 None."""
-    raw = P.ModelSetting.get(START_ERROR_KEY)
+    raw = get_direct(START_ERROR_KEY)
     if not raw:
         return None
     try:
@@ -1267,7 +1267,7 @@ def fail_start(job_name, mode, reason, section_label='전체', action=None,
 def _cancel_ids():
     """취소 요청된 작업의 claim_id 목록. 구 형식 '1'(전부 취소)이면
     ['*']로, 비어 있거나 깨졌으면 빈 목록으로 돌려준다."""
-    raw = P.ModelSetting.get(CANCEL_KEY) or ''
+    raw = get_direct(CANCEL_KEY) or ''
     if raw == '1':
         return ['*']
     if not raw:
@@ -1593,7 +1593,7 @@ def _resume_already_done(run_id, exact):
     """이 기동에서 resume_running이 이미 돌았으면 True — 마커에
     남긴 기동 식별자와 지금 기동을 비교한다."""
     try:
-        raw = P.ModelSetting.get(RESUME_RUN_KEY) or ''
+        raw = get_direct(RESUME_RUN_KEY) or ''
         if not raw:
             return False
         return _same_run(_parse_run_id(raw), run_id, exact)
@@ -1844,7 +1844,7 @@ class TaskPeriodic:
         fail-closed로 건너뛴다 (W5). 섹션 시작 시마다 다시 읽는다."""
         trash_parse_ok = True
         trash_section_keys = set()
-        raw_cur = P.ModelSetting.get('trash_current')
+        raw_cur = get_direct('trash_current')
         if raw_cur:
             try:
                 cur = json.loads(raw_cur)

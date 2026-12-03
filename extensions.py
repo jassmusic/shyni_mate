@@ -25,6 +25,7 @@ from plugin.create_plugin import PluginBase
 from plugin.logic_module_base import PluginModuleBase, PluginPageBase
 
 from .setup import F, P
+from .setting_io import get_int_direct, get_list_direct
 
 
 # rclone rc async job 대기 기한 (초). 대시보드·휴지통의 스캔 대기 기한(6시간)과
@@ -39,7 +40,7 @@ def get_rc_servers() -> list[dict]:
     로컬경로|리모트경로|ADDR#VFS|USER|PASS
     '''
     servers = []
-    for user_rule in P.ModelSetting.get_list('scan_vfs_change_rule', comment=None):
+    for user_rule in get_list_direct('scan_vfs_change_rule', comment=None):
         tmps = user_rule.split('|')
         if len(tmps) < 3:
             P.logger.warning(f'vfs/refresh 규칙을 확인하세요: {user_rule}')
@@ -89,7 +90,7 @@ def rc_command(function: Callable) -> Callable:
         # 시간 초과 시 결과는 빈 dict로 처리돼 다음 주기에 다시 시도한다.
         rc_timeout = 600
         try:
-            _v = P.ModelSetting.get_int('base_timeout_vfs_rc')
+            _v = get_int_direct('base_timeout_vfs_rc')
             if _v and _v > 0:
                 rc_timeout = _v
         except Exception:
@@ -634,6 +635,7 @@ class Base:
     def _migration(self, version_key: str, table: str, migrate_func: Callable) -> None:
         version = P.ModelSetting.get(version_key) or self._DB_VERSIONS[0]
         P.logger.debug(f'{table} 현재 DB 버전: {version}')
+        migrated = False
         with F.app.app_context():
             db_file = F.app.config['SQLALCHEMY_BINDS'][P.package_name].replace('sqlite:///', '').split('?')[0]
             try:
@@ -647,10 +649,14 @@ class Base:
                         version = ver
                     F.db.session.flush()
                 P.logger.debug(f'{table} 최종 DB 버전: {version}')
-                P.ModelSetting.set(version_key, version)
+                migrated = True
             except Exception:
                 P.logger.error(traceback.format_exc())
                 P.logger.error('마이그레이션 실패')
+        # 저장은 컨텍스트 밖에서 — ModelSetting.set도 새 컨텍스트를
+        # 만들어서, 안에서 부르면 중첩돼 연결 풀을 압박한다 (0.9.11)
+        if migrated:
+            P.ModelSetting.set(version_key, version)
 
     def socketio_emit(self, result: tuple[bool, str]) -> None:
         raise Exception('이 메소드를 구현하세요.')

@@ -17,6 +17,7 @@ from .task_periodic import (CANCEL_RESULT_MESSAGE, _cancel_shyni_scan,
                             apply_scan_result, scan_summary_text)
 
 logger = P.logger
+from .setting_io import get_direct, get_int_direct
 
 # 지금 이 스레드에서 돌고 있는 작업의 식별자 — start()가 _run을 같은
 # 스레드에서 부르므로, _run이 차지한 뒤에 오류가 나면 start()의
@@ -220,7 +221,7 @@ def _trash_skip_decision(running_library_keys, key):
 
 def get_trash_jobs():
     """ModelSetting에 저장된 휴지통 주기 작업 목록."""
-    raw = P.ModelSetting.get(TRASH_JOBS_KEY)
+    raw = get_direct(TRASH_JOBS_KEY)
     if raw:
         try:
             data = json.loads(raw)
@@ -251,7 +252,7 @@ def _parse_trash_currents(raw):
 
 def get_trash_currents():
     """지금 돌고 있는 휴지통 스캔 진행 상태 목록 (claim_id 순)."""
-    return _parse_trash_currents(P.ModelSetting.get(TRASH_CURRENT_KEY))
+    return _parse_trash_currents(get_direct(TRASH_CURRENT_KEY))
 
 
 def _save_trash_currents(curs):
@@ -306,7 +307,7 @@ def _max_wait_min():
     """작업 시작 대기 시간(분) — 설정값, 없거나 숫자가 아니면 기본 360분.
     음수는 기본값으로 취급한다. 0이면 기다리지 않는다."""
     try:
-        val = P.ModelSetting.get_int(TRASH_MAX_WAIT_KEY)
+        val = get_int_direct(TRASH_MAX_WAIT_KEY)
     except Exception:
         val = None
     if val is None or val < 0:
@@ -319,7 +320,7 @@ def _vfs_timeout_sec():
     없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
     0이면 제한 없음(None)을 돌려준다."""
     try:
-        val = P.ModelSetting.get_int(TRASH_VFS_TIMEOUT_KEY)
+        val = get_int_direct(TRASH_VFS_TIMEOUT_KEY)
     except Exception:
         val = None
     if val is None or val < 0:
@@ -344,7 +345,7 @@ def _scan_timeout_sec():
     없거나 숫자가 아니거나 음수면 기본 30분을 돌려주고,
     0이면 제한 없음(None)을 돌려준다."""
     try:
-        val = P.ModelSetting.get_int(TRASH_SCAN_TIMEOUT_KEY)
+        val = get_int_direct(TRASH_SCAN_TIMEOUT_KEY)
     except Exception:
         val = None
     if val is None or val < 0:
@@ -688,7 +689,7 @@ def clear_trash_start_error():
 
 def get_last_trash_start_error(max_age_sec=TRASH_START_ERROR_MAX_AGE_SEC):
     """가장 최근 시작 오류 — 없거나 깨졌거나 오래됐으면 None."""
-    raw = P.ModelSetting.get(TRASH_START_ERROR_KEY)
+    raw = get_direct(TRASH_START_ERROR_KEY)
     if not raw:
         return None
     try:
@@ -727,7 +728,7 @@ def fail_trash_start(job_name, mode, reason, section_label='전체', action=None
 def _trash_cancel_ids():
     """취소 요청된 작업의 claim_id 목록. 구 형식 '1'(전부 취소)이면
     ['*']로, 비어 있거나 깨졌으면 빈 목록으로 돌려준다."""
-    raw = P.ModelSetting.get(TRASH_CANCEL_KEY) or ''
+    raw = get_direct(TRASH_CANCEL_KEY) or ''
     if raw == '1':
         return ['*']
     if not raw:
@@ -781,7 +782,7 @@ def _now_text():
 def _vfs_use_async():
     """VFS 비동기 사용 여부 — 설정이 없으면 기본값(켜짐)으로 본다."""
     try:
-        v = P.ModelSetting.get(TRASH_VFS_ASYNC_KEY)
+        v = get_direct(TRASH_VFS_ASYNC_KEY)
     except Exception:
         v = None
     if v is None:
@@ -1062,7 +1063,7 @@ def _send_folder_scan(url, token, key, folder, seq):
     선택 실행(task_trash_selected._do_scan)과 같은 호출 — 휴지통
     작업은 여기서 전송만 하고 완료는 _wait_scan으로 기다린다."""
     shyni_path = ShyniBackend.map_path(folder)
-    wait = max(P.ModelSetting.get_int('scan_max_wait_time') or 5, 1) * 60
+    wait = max(get_int_direct('scan_max_wait_time') or 5, 1) * 60
     body = {'path': shyni_path, 'mode': 'add', 'wait': wait}
     res = requests.post(
         f'{url}/library/sections/{key}/refresh', json=body,
@@ -1291,7 +1292,7 @@ class TaskTrash:
 
         # 안전장치: 기준 경로가 하나라도 보이지 않으면 전체를 중단한다
         anchors = [a.strip() for a in
-                   (P.ModelSetting.get('scan_trash_schedule_anchors') or '').splitlines()
+                   (get_direct('scan_trash_schedule_anchors') or '').splitlines()
                    if a.strip()]
         for anchor in anchors:
             if not os.path.exists(anchor):

@@ -15,6 +15,7 @@ import threading
 from .setup import *
 
 logger = P.logger
+from .setting_io import get_bool_direct, get_direct
 
 _state = {'ready': False, 'tried': False}
 _lock = threading.Lock()
@@ -91,12 +92,12 @@ def params_fingerprint(params):
 
 def db_ready():
     """DB 정보를 활용해도 되는지 여부."""
-    if not P.ModelSetting.get_bool('base_db_use'):
+    if not get_bool_direct('base_db_use'):
         return False
     params = db_params()
     if params is None:
         return False
-    ok = P.ModelSetting.get('base_db_ok_hash') or ''
+    ok = get_direct('base_db_ok_hash') or ''
     return bool(ok) and ok == params_fingerprint(params)
 
 
@@ -351,7 +352,7 @@ def library_main_label(library_id):
     # ModuleStatus.SECTIONS_CACHE_KEY)에서 종류를 찾는다. 캐시가 없거나
     # 해당 라이브러리가 없으면 Relay 폴백으로 넘어간다.
     try:
-        raw = P.ModelSetting.get('status_sections_cache')
+        raw = get_direct('status_sections_cache')
         if raw:
             data = json.loads(raw).get('data') or []
             for sec in data:

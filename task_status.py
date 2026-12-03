@@ -32,6 +32,7 @@ from . import db_support
 
 name = 'status'
 logger = P.logger
+from .setting_io import get_direct
 
 STATE_KEY = 'status_db_stats_state'
 CACHE_KEY = 'status_db_stats_cache'
@@ -65,7 +66,7 @@ def read_state():
     if _state_memo and time.time() - _state_memo_at < 2.0:
         return dict(_state_memo)
     try:
-        raw = P.ModelSetting.get(STATE_KEY)
+        raw = get_direct(STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
@@ -93,7 +94,7 @@ def write_state(**kwargs):
 def read_last_error():
     """마지막 DB 통계 계산 실패 기록 — 없으면 None."""
     try:
-        raw = P.ModelSetting.get(LAST_ERROR_KEY)
+        raw = get_direct(LAST_ERROR_KEY)
         if raw:
             d = json.loads(raw)
             if isinstance(d, dict) and d.get('error'):
@@ -179,7 +180,7 @@ def _requeue_if_requested_during(req_at):
 
 def read_list_state():
     try:
-        raw = P.ModelSetting.get(LIST_STATE_KEY)
+        raw = get_direct(LIST_STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
@@ -273,7 +274,7 @@ def compute_list():
 def _stats_cache_age():
     """DB 통계 캐시의 나이(초) — 없으면 None."""
     try:
-        raw = P.ModelSetting.get(CACHE_KEY)
+        raw = get_direct(CACHE_KEY)
         if raw:
             saved = json.loads(raw)
             if isinstance(saved, dict) and saved.get('data'):
@@ -290,7 +291,7 @@ _trash_refresh_last = [0.0]
 
 def read_trash_cache():
     try:
-        raw = P.ModelSetting.get(TRASH_CACHE_KEY)
+        raw = get_direct(TRASH_CACHE_KEY)
         d = json.loads(raw) if raw else {}
         if isinstance(d, dict) and isinstance(d.get('data'), dict):
             return d
@@ -328,7 +329,7 @@ def trash_counts_for_stats():
     않아 다음 계산 때 다시 읽기를 시도한다). 캐시조차 없으면 빈 dict —
     개수를 세려고 API 전수 조회를 하는 경로는 없다 (0.9.10)."""
     try:
-        hours = int(P.ModelSetting.get('base_trash_counts_refresh_hours') or 12)
+        hours = int(get_direct('base_trash_counts_refresh_hours') or 12)
     except Exception:
         hours = 12
     cache = read_trash_cache()

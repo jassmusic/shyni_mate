@@ -37,6 +37,7 @@ from .setup import *
 from . import db_support
 
 logger = P.logger
+from .setting_io import get_direct
 
 STATE_KEY = 'meta_view_state'
 BULK_KEY = 'meta_bulk_state'
@@ -60,7 +61,7 @@ def read_state():
     if _state_memo and time.time() - _state_memo_at < 2.0:
         return dict(_state_memo)
     try:
-        raw = P.ModelSetting.get(STATE_KEY)
+        raw = get_direct(STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
@@ -87,7 +88,7 @@ def write_state(**kwargs):
 
 def read_cache():
     try:
-        raw = P.ModelSetting.get(CACHE_KEY)
+        raw = get_direct(CACHE_KEY)
         if raw:
             cache = json.loads(raw)
             if isinstance(cache, dict):
@@ -156,7 +157,7 @@ def read_index():
     1회 파싱해 만들어 저장한다 (마이그레이션, 최초 1회만 느림).
     요약이 없는 옛 인덱스도 본 캐시에서 다시 만든다."""
     try:
-        raw = P.ModelSetting.get(INDEX_KEY)
+        raw = get_direct(INDEX_KEY)
         if raw:
             index = json.loads(raw)
             if isinstance(index, dict):
@@ -289,7 +290,7 @@ def request_view(lib_id, force=False):
 
 def read_bulk():
     try:
-        raw = P.ModelSetting.get(BULK_KEY)
+        raw = get_direct(BULK_KEY)
         if raw:
             data = json.loads(raw)
             if isinstance(data, dict):

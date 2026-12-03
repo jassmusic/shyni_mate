@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 
 import requests
 
-from .setting_io import get_cached
+from .setting_io import get_cached, get_bool_direct, get_direct, get_int_direct
 from .setup import *
 
 logger = P.logger
@@ -83,11 +83,11 @@ def _url():
 
 
 def _attach_thumb():
-    return P.ModelSetting.get_bool('webhook_attach_thumb')
+    return get_bool_direct('webhook_attach_thumb')
 
 
 def _play_allowed(event):
-    raw = (P.ModelSetting.get('webhook_play_events') or '').strip()
+    raw = (get_direct('webhook_play_events') or '').strip()
     if not raw:
         return True
     allowed = set()
@@ -106,7 +106,7 @@ def _read_json_raw(key, default):
     실패하면 원시는 None(또는 저장된 문자열), 값은 기본값을 돌려준다.
     """
     try:
-        raw = P.ModelSetting.get(key)
+        raw = get_direct(key)
         if raw:
             try:
                 data = json.loads(raw)
@@ -191,7 +191,7 @@ def handle_event(payload, thumb_bytes):
         if enqueue_play(payload, thumb_bytes):
             _dispatch_async(dispatch_drain)
     elif event == 'library.new':
-        if P.ModelSetting.get_bool('webhook_library_use'):
+        if get_bool_direct('webhook_library_use'):
             buffer_library_new(payload, thumb_bytes)
             _dispatch_async(dispatch_drain)
 
@@ -496,13 +496,13 @@ def flush_library_buffer(force=False):
     """
     if not _use() or not _url():
         return False
-    if not P.ModelSetting.get_bool('webhook_library_use'):
+    if not get_bool_direct('webhook_library_use'):
         return False
     buf = _read_json(LIB_BUFFER_KEY, {'libs': {}, 'last_at': 0, 'dropped': 0})
     libs = buf.get('libs') or {}
     if not libs:
         return False
-    interval = P.ModelSetting.get_int('webhook_library_interval_min') or 5
+    interval = get_int_direct('webhook_library_interval_min') or 5
     if not force and time.time() - (buf.get('last_at') or 0) < max(1, interval) * 60:
         return False
     sent_any = False
@@ -571,7 +571,7 @@ def dispatch_drain():
                     buf = _read_json(LIB_BUFFER_KEY,
                                      {'libs': {}, 'last_at': 0, 'dropped': 0})
                     if buf.get('libs'):
-                        interval = (P.ModelSetting.get_int(
+                        interval = (get_int_direct(
                             'webhook_library_interval_min') or 5)
                         remain = (max(1, interval) * 60
                                   - (time.time() - (buf.get('last_at') or 0)))

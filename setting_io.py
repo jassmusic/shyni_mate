@@ -23,6 +23,67 @@ _cache = {}
 _lock = threading.Lock()
 
 
+def get_direct(key):
+    """app_context 중첩 없이 설정값을 읽는다.
+
+    프레임워크 ModelSetting.get은 읽을 때마다 새 app_context를 여는데,
+    이미 컨텍스트 안에서 부르면 중첩되고 빌린 연결이 풀로 돌아가지
+    않는 것이 실측됐다 (2026-11-17 실드 — 워커 핸들 누적, 재부팅
+    10분 만에 풀 고갈). 컨텍스트가 있으면 현재 세션으로 직접 조회하고,
+    없을 때만 프레임워크 방식을 쓴다. 도중에 실패해도 프레임워크
+    방식으로 떨어지니 읽는 값은 같다 (0.9.11에서 실드 수정 반영).
+    """
+    try:
+        import flask
+        if flask.has_app_context():
+            ret = F.db.session.query(P.ModelSetting).filter_by(key=key).first()
+            return ret.value.strip() if ret is not None else None
+    except Exception:
+        pass
+    return P.ModelSetting.get(key)
+
+
+def get_list_direct(key, delimeter='\n', comment='#'):
+    """get_direct의 목록 버전 — 프레임워크 get_list와 같은 파싱을 한다.
+
+    값이 없으면 프레임워크는 None을 돌려주지만, 여기서는 빈 목록을
+    돌려준다 (부르는 쪽이 그대로 순회할 수 있게).
+    """
+    try:
+        import flask
+        if flask.has_app_context():
+            value = get_direct(key)
+            if value is None:
+                return []
+            value = value.replace('\\n', delimeter)
+            if comment is None:
+                values = [x.strip() for x in value.split(delimeter)]
+            else:
+                values = [x.split(comment)[0].strip() for x in value.split(delimeter)]
+            return P.ModelSetting.get_list_except_empty(values)
+    except Exception:
+        pass
+    return P.ModelSetting.get_list(key, delimeter=delimeter, comment=comment)
+
+
+def get_int_direct(key):
+    """get_direct의 정수 버전 — 프레임워크 get_int와 같은 의미.
+
+    값이 없거나 숫자로 못 바꾸면 None을 돌려준다."""
+    v = get_direct(key)
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except Exception:
+        return None
+
+
+def get_bool_direct(key):
+    """get_direct의 불리언 버전 — 프레임워크 get_bool와 같은 의미."""
+    return get_direct(key) == 'True'
+
+
 def get_cached(key, ttl=5.0):
     """설정값을 읽되, ttl 안에서는 프로세스 캐시를 재사용한다."""
     now = time.time()
@@ -30,7 +91,7 @@ def get_cached(key, ttl=5.0):
         ent = _cache.get(key)
         if ent is not None and now - ent[1] < ttl:
             return ent[0]
-    value = P.ModelSetting.get(key)
+    value = get_direct(key)
     with _lock:
         _cache[key] = (value, now)
     return value

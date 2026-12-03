@@ -8,6 +8,8 @@ from .setup import *
 
 logger = P.logger
 
+from .setting_io import get_int_direct
+
 
 class ShyniBackend:
 
@@ -21,9 +23,12 @@ class ShyniBackend:
         # 연결 정보는 기본 설정(base_shyni_*)에서 읽는다.
         # 토큰은 암호화 저장 대상이라 읽을 때 복호화한다 (secret_store).
         from . import secret_store
-        url = (P.ModelSetting.get('base_shyni_url') or '').strip().rstrip('/')
+        from .setting_io import get_cached
+        # 읽기는 setting_io 경유 — 프레임워크 get을 그대로 부르면 확인
+        # 주기마다 app_context가 중첩돼 연결 풀이 마른다 (0.9.11)
+        url = (get_cached('base_shyni_url') or '').strip().rstrip('/')
         token = (secret_store.decrypt_value(
-            P.ModelSetting.get('base_shyni_token')) or '').strip()
+            get_cached('base_shyni_token')) or '').strip()
         return url, token
 
     @staticmethod
@@ -31,7 +36,8 @@ class ShyniBackend:
         """shyni_mate가 보는 경로 → 샤이니 서버가 보는 경로 (scan_shyni_path_rule: 'src|dst' 줄단위)."""
         if not local_path:
             return None
-        rules = P.ModelSetting.get_list('scan_shyni_path_rule')
+        from .setting_io import get_list_direct
+        rules = get_list_direct('scan_shyni_path_rule')
         for rule in rules:
             tmps = rule.split('|')
             if len(tmps) != 2:
@@ -251,7 +257,7 @@ class ShyniBackend:
             body = {
                 'path': shyni_path,
                 'mode': scan_mode,
-                'wait': max(P.ModelSetting.get_int('scan_max_wait_time') or 5, 1) * 60,
+                'wait': max(get_int_direct('scan_max_wait_time') or 5, 1) * 60,
             }
             if scan_mode == 'add':
                 body.update(ShyniBackend.gather_probe_payload(db_item, shyni_path))
@@ -416,7 +422,7 @@ class ShyniBackend:
             if not url or not token:
                 return
             headers = {'X-Plex-Token': token, 'Accept': 'application/json'}
-            timeout = max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10)
+            timeout = max(get_int_direct('scan_probe_timeout_sec') or 60, 10)
             if timeout_cap:
                 timeout = min(timeout, timeout_cap)
             path = ShyniBackend._refresh_path(db_item.target)
@@ -569,7 +575,7 @@ class ShyniBackend:
                 logger.warning(f'[Shyni] 메타 새로고침(수동): 연결 설정이 없어 중단: item={item_id}')
                 return
             headers = {'X-Plex-Token': token, 'Accept': 'application/json'}
-            timeout = max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10)
+            timeout = max(get_int_direct('scan_probe_timeout_sec') or 60, 10)
             res = requests.get(f'{url}/compat/metadata_by_path',
                                params=ShyniBackend._by_path_params(
                                    ShyniBackend._refresh_path(db_item.target),
@@ -620,7 +626,7 @@ class ShyniBackend:
                            params=ShyniBackend._by_path_params(
                                shyni_path, ShyniBackend._section_of(db_item)),
                            headers=headers,
-                           timeout=min(max(P.ModelSetting.get_int('scan_probe_timeout_sec') or 60, 10), 20))
+                           timeout=min(max(get_int_direct('scan_probe_timeout_sec') or 60, 10), 20))
         if res.status_code == 404:
             return False
         res.raise_for_status()
@@ -657,7 +663,7 @@ class ShyniBackend:
             return
         section_id = section['section_id']
         ShyniBackend._record_section(db_item, url, headers, section)
-        wait = max(P.ModelSetting.get_int('scan_max_wait_time') or 5, 1) * 60
+        wait = max(get_int_direct('scan_max_wait_time') or 5, 1) * 60
         attempt = ShyniBackend._next_attempt(db_item)
         body = {'path': shyni_path, 'mode': 'add', 'wait': wait}
         body.update(ShyniBackend.gather_probe_payload(db_item, shyni_path))
@@ -798,7 +804,7 @@ class ShyniBackend:
         실패로 남는다 (복구는 리셋).
         설정이 0이면 이 기능을 끈다. 실패로 바꾸면 True를 돌려준다."""
         if fail_min is None:
-            fail_min = P.ModelSetting.get_int('scan_analyze_fail_min')
+            fail_min = get_int_direct('scan_analyze_fail_min')
             # 0은 '기능 끔'이라 의미가 있어 or 기본값이 아니라
             # None일 때만 기본값(60분)으로 채운다
             if fail_min is None:

@@ -39,6 +39,7 @@ from .extensions import vfs_refresh
 from .shyni_backend import ShyniBackend
 
 logger = P.logger
+from .setting_io import get_direct, get_int_direct
 
 STATE_KEY = 'trash_sel_state'
 REQUEST_EXPIRE = 15 * 60
@@ -64,7 +65,7 @@ def read_sel_state():
     if _state_memo and time.time() - _state_memo_at < 2.0:
         return dict(_state_memo)
     try:
-        raw = P.ModelSetting.get(STATE_KEY)
+        raw = get_direct(STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
@@ -177,7 +178,7 @@ def _do_scan(lib_id, folder, seq):
     if not url or not token:
         raise RuntimeError('기본 설정에서 shyni 주소와 토큰을 먼저 설정해 주세요.')
     shyni_path = ShyniBackend.map_path(folder)
-    wait = max(P.ModelSetting.get_int('scan_max_wait_time') or 5, 1) * 60
+    wait = max(get_int_direct('scan_max_wait_time') or 5, 1) * 60
     body = {'path': shyni_path, 'mode': 'add', 'wait': wait}
     res = requests.post(
         f'{url}/library/sections/{lib_id}/refresh', json=body,

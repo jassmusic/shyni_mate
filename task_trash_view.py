@@ -23,6 +23,7 @@ from .setup import *
 from . import db_support
 
 logger = P.logger
+from .setting_io import get_direct
 
 STATE_KEY = 'trash_view_state'
 BULK_KEY = 'trash_bulk_state'
@@ -45,7 +46,7 @@ def read_state():
     if _state_memo and time.time() - _state_memo_at < 2.0:
         return dict(_state_memo)
     try:
-        raw = P.ModelSetting.get(STATE_KEY)
+        raw = get_direct(STATE_KEY)
         if raw:
             state = json.loads(raw)
             if isinstance(state, dict):
@@ -72,7 +73,7 @@ def write_state(**kwargs):
 
 def read_cache():
     try:
-        raw = P.ModelSetting.get(CACHE_KEY)
+        raw = get_direct(CACHE_KEY)
         if raw:
             cache = json.loads(raw)
             if isinstance(cache, dict):
@@ -211,7 +212,7 @@ def request_view(lib_id, force=False):
 
 def read_bulk():
     try:
-        raw = P.ModelSetting.get(BULK_KEY)
+        raw = get_direct(BULK_KEY)
         if raw:
             data = json.loads(raw)
             if isinstance(data, dict):

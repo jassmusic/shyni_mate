@@ -247,95 +247,98 @@ class ModelScanItem(ModelBase):
 
     @classmethod
     def make_query(cls, req, order='desc', search='', option1='all', option2='all', option3='all'):
-        with F.app.app_context():
-            # 표시 상태 이름으로 검색하면(예: '분석중') 경로가 아니라 그 상태로 걸러 본다.
-            # 상태 필터(option2)를 직접 고른 경우가 우선한다.
-            if option2 == 'all' and (search or '').strip() == '분석중':
-                option2 = 'ANALYZING'
-                query = F.db.session.query(cls)
+        # app_context를 여기서 또 열지 않는다 — 호출자(웹 요청·
+        # summary_counts)가 이미 컨텍스트를 갖고 있고, 중첩되면 빌린
+        # 연결이 풀로 돌아가지 않는 것이 실드에서 실측됐다
+        # (2026-11-17, 0.9.11에서 반영).
+        # 표시 상태 이름으로 검색하면(예: '분석중') 경로가 아니라 그 상태로 걸러 본다.
+        # 상태 필터(option2)를 직접 고른 경우가 우선한다.
+        if option2 == 'all' and (search or '').strip() == '분석중':
+            option2 = 'ANALYZING'
+            query = F.db.session.query(cls)
+        else:
+            query = cls.make_query_search(F.db.session.query(cls), search, cls.target)
+
+        if option1 != 'all':
+            query = query.filter(cls.callback == option1)
+
+        if option2 != 'all':
+            if option2 == 'SCANNING':
+                # 진행중 — 대기(ffprobe/스캔 차례)가 아니라 실제로 스캔이 도는 중.
+                # analyze 대기 시간을 넘긴 항목은 아래 '분석중'으로 따로 가른다.
+                query = query.filter(cls.status == 'READY',
+                                     cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
+                                     or_(cls.shyni_phase.is_(None),
+                                         not_(cls.shyni_phase.in_(('probe_assembling', 'queued')))),
+                                     not_(cls.analyze_overdue_condition()))
+            elif option2 == 'ANALYZING':
+                # 분석중 — 스캔은 시작됐지만 analyze 단계에서 analyze 대기 시간 이상
+                # 머무는 중. 동시 스캔 수 게이트에서 제외되는 항목과 같은 기준
+                # (analyze_overdue_condition)을 쓴다. ffprobe 대기·스캔 대기와는
+                # 겹치지 않게 그 분류를 먼저 적용한 나머지를 가른다.
+                query = query.filter(cls.status == 'READY',
+                                     cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
+                                     or_(cls.shyni_phase.is_(None),
+                                         not_(cls.shyni_phase.in_(('probe_assembling', 'queued')))),
+                                     cls.analyze_overdue_condition())
+            elif option2 == 'ASSEMBLING':
+                # ffprobe 대기 중 — 전송은 됐고 shyni가 나머지 데이터를 기다리는 중
+                query = query.filter(cls.status == 'READY',
+                                     cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
+                                     cls.shyni_phase == 'probe_assembling',
+                                     or_(cls.probe_expected.is_(None),
+                                         cls.probe_expected == 0,
+                                         cls.probe_received.is_(None),
+                                         cls.probe_received < cls.probe_expected))
+            elif option2 == 'QUEUED':
+                # 스캔 대기 중 — 데이터는 다 모였고(또는 일반 job이) 스캐너 차례를 기다리는 중
+                query = query.filter(cls.status == 'READY',
+                                     cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
+                                     or_(cls.shyni_phase == 'queued',
+                                         and_(cls.shyni_phase == 'probe_assembling',
+                                              cls.probe_expected.isnot(None),
+                                              cls.probe_expected > 0,
+                                              cls.probe_received.isnot(None),
+                                              cls.probe_received >= cls.probe_expected)))
+            elif option2 == 'ALREADY_IN_DB':
+                # 완료됐지만 신규 등록이 없어 이미 반영돼 있던 항목 (plex의 FINISH_ADD_ALREADY_IN_DB)
+                query = query.filter(cls.status == 'FINISH_SHYNI',
+                                     cls.in_library.is_(True))
+            elif option2 == 'NOT_FIND_LIBRARY':
+                query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
+                                     cls.shyni_status == 'NOT_FIND_LIBRARY')
+            elif option2 == 'NOT_FIND_IN_LIBRARY':
+                query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
+                                     cls.shyni_status == 'NOT_FIND_IN_LIBRARY')
+            elif option2 == 'FAILED':
+                # 라이브러리/항목 없음 외의 job 실패·오류
+                query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
+                                     cls.shyni_status.in_(('FAILED', 'ERROR')))
+            elif option2 == 'ANALYZE_TIMEOUT':
+                # analyze 후 대기 시간을 넘겨 실패로 확정된 항목 (시간 초과)
+                query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
+                                     cls.shyni_status == 'ANALYZE_TIMEOUT')
+            elif option2 == 'HELD':
+                # 보류 — Shyni 연동이 꺼진 동안 쌓여, 켜도 자동 처리되지 않는 항목
+                query = query.filter(cls.status == 'READY', cls.held.is_(True))
+            elif option2 == 'READY':
+                # 진행중은 READY가 아니다 — 아직 전송되지 않은 항목만 (보류 제외)
+                query = query.filter(cls.status == 'READY',
+                                     or_(cls.held.is_(None), cls.held.is_(False)),
+                                     or_(cls.shyni_status.is_(None),
+                                         not_(cls.shyni_status.in_(('RUNNING', 'REQUESTED')))))
             else:
-                query = cls.make_query_search(F.db.session.query(cls), search, cls.target)
+                query = query.filter(cls.status == option2)
 
-            if option1 != 'all':
-                query = query.filter(cls.callback == option1)
+        if option3 != 'all':
+            query = query.filter(cls.mode == option3)
 
-            if option2 != 'all':
-                if option2 == 'SCANNING':
-                    # 진행중 — 대기(ffprobe/스캔 차례)가 아니라 실제로 스캔이 도는 중.
-                    # analyze 대기 시간을 넘긴 항목은 아래 '분석중'으로 따로 가른다.
-                    query = query.filter(cls.status == 'READY',
-                                         cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
-                                         or_(cls.shyni_phase.is_(None),
-                                             not_(cls.shyni_phase.in_(('probe_assembling', 'queued')))),
-                                         not_(cls.analyze_overdue_condition()))
-                elif option2 == 'ANALYZING':
-                    # 분석중 — 스캔은 시작됐지만 analyze 단계에서 analyze 대기 시간 이상
-                    # 머무는 중. 동시 스캔 수 게이트에서 제외되는 항목과 같은 기준
-                    # (analyze_overdue_condition)을 쓴다. ffprobe 대기·스캔 대기와는
-                    # 겹치지 않게 그 분류를 먼저 적용한 나머지를 가른다.
-                    query = query.filter(cls.status == 'READY',
-                                         cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
-                                         or_(cls.shyni_phase.is_(None),
-                                             not_(cls.shyni_phase.in_(('probe_assembling', 'queued')))),
-                                         cls.analyze_overdue_condition())
-                elif option2 == 'ASSEMBLING':
-                    # ffprobe 대기 중 — 전송은 됐고 shyni가 나머지 데이터를 기다리는 중
-                    query = query.filter(cls.status == 'READY',
-                                         cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
-                                         cls.shyni_phase == 'probe_assembling',
-                                         or_(cls.probe_expected.is_(None),
-                                             cls.probe_expected == 0,
-                                             cls.probe_received.is_(None),
-                                             cls.probe_received < cls.probe_expected))
-                elif option2 == 'QUEUED':
-                    # 스캔 대기 중 — 데이터는 다 모였고(또는 일반 job이) 스캐너 차례를 기다리는 중
-                    query = query.filter(cls.status == 'READY',
-                                         cls.shyni_status.in_(('RUNNING', 'REQUESTED')),
-                                         or_(cls.shyni_phase == 'queued',
-                                             and_(cls.shyni_phase == 'probe_assembling',
-                                                  cls.probe_expected.isnot(None),
-                                                  cls.probe_expected > 0,
-                                                  cls.probe_received.isnot(None),
-                                                  cls.probe_received >= cls.probe_expected)))
-                elif option2 == 'ALREADY_IN_DB':
-                    # 완료됐지만 신규 등록이 없어 이미 반영돼 있던 항목 (plex의 FINISH_ADD_ALREADY_IN_DB)
-                    query = query.filter(cls.status == 'FINISH_SHYNI',
-                                         cls.in_library.is_(True))
-                elif option2 == 'NOT_FIND_LIBRARY':
-                    query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
-                                         cls.shyni_status == 'NOT_FIND_LIBRARY')
-                elif option2 == 'NOT_FIND_IN_LIBRARY':
-                    query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
-                                         cls.shyni_status == 'NOT_FIND_IN_LIBRARY')
-                elif option2 == 'FAILED':
-                    # 라이브러리/항목 없음 외의 job 실패·오류
-                    query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
-                                         cls.shyni_status.in_(('FAILED', 'ERROR')))
-                elif option2 == 'ANALYZE_TIMEOUT':
-                    # analyze 후 대기 시간을 넘겨 실패로 확정된 항목 (시간 초과)
-                    query = query.filter(cls.status == 'FINISH_SHYNI_FAILED',
-                                         cls.shyni_status == 'ANALYZE_TIMEOUT')
-                elif option2 == 'HELD':
-                    # 보류 — Shyni 연동이 꺼진 동안 쌓여, 켜도 자동 처리되지 않는 항목
-                    query = query.filter(cls.status == 'READY', cls.held.is_(True))
-                elif option2 == 'READY':
-                    # 진행중은 READY가 아니다 — 아직 전송되지 않은 항목만 (보류 제외)
-                    query = query.filter(cls.status == 'READY',
-                                         or_(cls.held.is_(None), cls.held.is_(False)),
-                                         or_(cls.shyni_status.is_(None),
-                                             not_(cls.shyni_status.in_(('RUNNING', 'REQUESTED')))))
-                else:
-                    query = query.filter(cls.status == option2)
+        if order == 'desc':
+            query = query.order_by(desc(cls.id))
+        else:
+            query = query.order_by(cls.id)
 
-            if option3 != 'all':
-                query = query.filter(cls.mode == option3)
-
-            if order == 'desc':
-                query = query.order_by(desc(cls.id))
-            else:
-                query = query.order_by(cls.id)
-
-            return query
+        return query
 
 
     @classmethod
