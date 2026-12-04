@@ -175,6 +175,7 @@ class ModuleScan(PluginModuleBase):
                     try:
                         fresh = ModelScanItem.summary_counts()
                         fresh['ts'] = now_ts
+                        fresh['mount_hold'] = ShyniBackend.mount_hold_state()
                         _last_ondemand_summary = now_ts
                         summary = fresh
                         try:

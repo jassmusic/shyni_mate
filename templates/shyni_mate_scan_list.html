@@ -538,6 +538,7 @@ function paintScanSummary(ret) {
   if (sm.assembling) segs.push('ffprobe 대기 중 <strong>' + sm.assembling + '개</strong>');
   segs.push('준비중 <strong>' + (sm.ready || 0) + '개</strong>');
   if (sm.held) segs.push('보류 <strong>' + sm.held + '개</strong>');
+  if (sm.mount_hold) segs.push('<span style="color:#c0392b">마운트 이상으로 전송 보류 중 <strong>' + (sm.mount_hold.since || '') + '부터</strong></span>');
   $('#scan_summary_div').html(segs.join(' · ') + ' <span id="scan_summary_ago" style="color:#aaa; font-size:13px"></span>');
   var scnDiv = $('#scan_scanning_ids_div');
   if (sm.scanning_ids && sm.scanning_ids.length) {

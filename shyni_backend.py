@@ -1,3 +1,5 @@
+import errno
+import json
 import os
 import time
 from datetime import timedelta
@@ -440,6 +442,93 @@ class ShyniBackend:
         except Exception as e:
             logger.warning(f'[Shyni] 앨범 정보 조회 실패(무시): item={db_item.id} {e}')
 
+    # ── 마운트 보류 (2단계) ──
+    # 마운트가 죽으면(ENOTCONN) 전송을 멈추고 큐를 보존한다. 판정은 os.stat 한 번이다:
+    # 죽은 FUSE 마운트 안의 어떤 경로든 stat이 ENOTCONN(107)을 내고, 마운트가 살아
+    # 있는데 경로만 없으면 FileNotFoundError가 나므로 둘을 구분할 수 있다.
+    MOUNT_HOLD_KEY = 'scan_mount_hold'
+    _MOUNT_PROBE_TTL = 120
+    _mount_probe_cache = {'at': 0, 'dead': False}
+
+    @staticmethod
+    def mount_dead(path):
+        """경로가 속한 마운트가 죽었는지 — True면 전송·스캔을 멈춘다.
+        파일 경로면 부모 폴더로 본다. stat 실패 중 ENOTCONN만 죽은 것으로 보고,
+        그 외(파일 없음·권한 등)는 마운트가 살아 있는 것으로 본다."""
+        p = (path or '').rstrip('/')
+        if not p:
+            return False
+        if os.path.splitext(p)[1].lower() in ('.mp3', '.flac', '.m4a', '.aac', '.ogg', '.wav',
+                                               '.opus', '.wma', '.mp4', '.mkv', '.avi', '.ts',
+                                               '.m2ts', '.mov', '.m4v', '.zip', '.cbz', '.epub',
+                                               '.pdf', '.txt', '.yaml', '.yml', '.nfo'):
+            p = p.rsplit('/', 1)[0] or '/'
+        try:
+            os.stat(p)
+            dead = False
+        except OSError as e:
+            dead = (e.errno == errno.ENOTCONN)
+        except Exception:
+            dead = False
+        ShyniBackend._mount_probe_cache = {'at': time.time(), 'dead': dead}
+        return dead
+
+    @staticmethod
+    def mount_dead_cached():
+        """최근 120초 안의 마운트 확인 결과 — 없으면 None. 확정 주기가 항목마다
+        stat을 다시 부르지 않게 캐시를 쓴다."""
+        ent = ShyniBackend._mount_probe_cache
+        if time.time() - ent['at'] > ShyniBackend._MOUNT_PROBE_TTL:
+            return None
+        return ent['dead']
+
+    @staticmethod
+    def mount_hold_state():
+        """보류 상태 — {'since': 'YYYY-MM-DD HH:MM:SS', 'path': ...} 또는 None.
+        설정 키에 남겨 재시작해도 유지되고 현황 화면에서 읽는다."""
+        try:
+            from .setting_io import get_cached
+            raw = get_cached(ShyniBackend.MOUNT_HOLD_KEY)
+            if not raw:
+                return None
+            val = json.loads(raw)
+            return val if isinstance(val, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def set_mount_hold(dead, path):
+        """보류 상태를 전환 시에만 기록한다. 쓰는 곳은 전송 주기 한 곳뿐이다."""
+        try:
+            from .setting_io import set_cached
+            if dead:
+                if ShyniBackend.mount_hold_state() is not None:
+                    return
+                val = json.dumps({'since': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                  'path': path or ''}, ensure_ascii=False)
+            else:
+                val = ''
+            if set_cached(ShyniBackend.MOUNT_HOLD_KEY, val):
+                logger.warning(f"[Shyni] 마운트 보류 {'시작' if dead else '해제'}: {path or ''}")
+        except Exception as e:
+            logger.warning(f'[Shyni] 마운트 보류 상태 저장 실패: {e}')
+
+    @staticmethod
+    def _mount_hold_requeue(db_item, st):
+        """마운트 때문에 실패한 항목을 재전송 횟수 미소모로 되돌린다.
+        마운트가 죽어 있으면 경로 실패를 믿을 수 없다 — shyni가 못 본 것은
+        경로 탓이 아니라 마운트 탓이다. NOT_FIND_IN_LIBRARY도 같은 이유로
+        되돌린다 (섹션 자체가 없는 NOT_FIND_LIBRARY는 제외).
+        확인 결과는 전송 주기가 남긴 최근 120초 캐시만 쓴다 — 여기서
+        stat을 다시 부르면 확정 주기가 항목마다 마운트를 건드린다."""
+        if st not in ShyniBackend.RETRYABLE_FAIL and st != 'NOT_FIND_IN_LIBRARY':
+            return False
+        if ShyniBackend.mount_dead_cached() is not True:
+            return False
+        return ShyniBackend._auto_retry(
+            db_item, st, charge=False,
+            force=(st == 'NOT_FIND_IN_LIBRARY'))
+
     @staticmethod
     def finalize(db_item):
         """샤이니 결과가 확정되면 항목을 FINISH 처리한다.
@@ -461,6 +550,8 @@ class ShyniBackend:
                 if db_item.meta_info is not before:
                     db_item.save()
         elif st in ShyniBackend.TERMINAL_FAIL:
+            if ShyniBackend._mount_hold_requeue(db_item, st):
+                return
             if ShyniBackend._auto_retry(db_item, st):
                 return
             logger.warning(f'[Shyni] 처리 실패: item={db_item.id} mode={db_item.mode} 결과={st}')
@@ -468,19 +559,23 @@ class ShyniBackend:
         # RUNNING/None → READY 유지, 다음 filecheck 주기에 재판정
 
     @staticmethod
-    def _auto_retry(db_item, st):
+    def _auto_retry(db_item, st, charge=True, force=False):
         """일시 실패면 항목을 초기 상태로 되돌려 스스로 다시 전송하게 한다.
 
         필드 정리는 수동 리셋(mod_scan의 reset_items)과 같은 집합이다 —
         자동 재전송 횟수(auto_retry_count)만 되돌리지 않고 1 올린다.
         상한을 다 썼거나 일시 실패가 아니면 False를 돌려주고, 호출부가
-        실패로 확정한다."""
-        if st not in ShyniBackend.RETRYABLE_FAIL:
+        실패로 확정한다.
+        charge=False면 횟수를 올리지 않는다 — 마운트 탓 실패(_mount_hold_requeue)
+        는 재전송 횟수를 쓰지 않는다. force=True는 NOT_FIND_IN_LIBRARY처럼
+        평소에는 재전송하지 않는 결과도 마운트 탓일 때 되돌리게 한다."""
+        if st not in ShyniBackend.RETRYABLE_FAIL and not force:
             return False
         count = getattr(db_item, 'auto_retry_count', None) or 0
-        if count >= ShyniBackend.AUTO_RETRY_MAX:
+        if charge and count >= ShyniBackend.AUTO_RETRY_MAX:
             return False
-        db_item.auto_retry_count = count + 1
+        if charge:
+            db_item.auto_retry_count = count + 1
         db_item.shyni_status = None
         db_item.in_library = None
         db_item.shyni_job_id = None
@@ -514,8 +609,12 @@ class ShyniBackend:
         db_item.reset_done = True
         db_item.reset_time = datetime.now()
         db_item.set_status('READY', save=True)
-        logger.warning(f'[Shyni] 일시 실패({st})로 자동 재전송 대기: item={db_item.id} '
-                       f'mode={db_item.mode} 재시도 {count + 1}/{ShyniBackend.AUTO_RETRY_MAX}')
+        if charge:
+            logger.warning(f'[Shyni] 일시 실패({st})로 자동 재전송 대기: item={db_item.id} '
+                           f'mode={db_item.mode} 재시도 {count + 1}/{ShyniBackend.AUTO_RETRY_MAX}')
+        else:
+            logger.warning(f'[Shyni] 마운트 이상({st})으로 자동 재대기: item={db_item.id} '
+                           f'mode={db_item.mode} 재전송 횟수 미소모')
         return True
 
     @staticmethod

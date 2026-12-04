@@ -180,6 +180,7 @@ class Task:
         try:
             summary = ModelScanItem.summary_counts()
             summary['ts'] = time.time()
+            summary['mount_hold'] = ShyniBackend.mount_hold_state()
             P.ModelSetting.set('scan_summary_cache', json.dumps(summary))
         except Exception as e:
             logger.error(f'[Scan] 진행현황 캐시 저장 실패: {e}')
@@ -214,6 +215,15 @@ class Task:
         cycle_idle = (ready_count == 0 and running == 0
                       and assembling == 0)
         pending_groups = Task.running_probe_groups()
+        # 마운트 보류 (2단계) — 마운트가 죽어 있으면 이번 주기 전송을 통째로 건너뛴다.
+        # 항목은 건드리지 않는다 (파일체크 횟수·전송 오류 횟수 소모 없음).
+        # READY가 없을 때는 확인할 것도 없어 비용이 0이다.
+        if items:
+            if ShyniBackend.mount_dead(items[0].target):
+                ShyniBackend.set_mount_hold(True, items[0].target)
+                Task._set_stage('scan_send_stage', 'idle')
+                return cycle_idle
+            ShyniBackend.set_mount_hold(False, None)
         # 디스크·메모리 양보(scan_io_yield_*, scan_mem_yield_*)는 0.9.10에서
         # 제거했다 — 임계에 걸리면 신규 전송이 매 주기 미뤄져 사실상 상시
         # 브레이크였고(2026-12-01 실측: 시간당 32개), 부하 조절은 동시 스캔
