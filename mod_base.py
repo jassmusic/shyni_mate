@@ -83,6 +83,11 @@ class ModuleBase(PluginModuleBase):
             # 새로 설치한 서버에서도 설정 저장이 실패한다 (2026-11-18 쉴드 실측).
             # 키 이름은 mod_status.py의 LIBRARY_SCAN_LIMIT_KEY와 같은 값이다.
             'scan_max_library_scan_count' : '2',
+            # 마운트 이상 시 스캔 보류 (0.9.13) — 기본 설정의 스캔 전역 설정에
+            # 항목이 있다. 켜져 있으면 마운트가 끊긴 것으로 확인될 때 스캔
+            # 목록·주기적 스캔·휴지통 스캔을 멈추고 항목을 그대로 둔다.
+            # 꺼져 있으면 마운트 상태를 확인하지 않고 스캔한다. 기본값 켬.
+            f'{self.name}_mount_hold_use' : 'True',
         }
         # 매뉴얼 페이지: /shyni_mate/manual_toc — 소개 매뉴얼을 FF 안에서
         # 템플릿으로 보여준다. 정적 라우트라 기본 라우트 /<sub>보다 우선 매칭된다.

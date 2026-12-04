@@ -1364,6 +1364,17 @@ class TaskTrash:
                 item.finish('skipped', '현황에서 작업 중이라 건너뛰었습니다.')
                 continue
 
+            # 마운트 보류 (0.9.13) — 스캔이 들어간 동작에서 마운트가 죽어
+            # 있으면 이 섹션을 실패로 남기지 않고 건너뛴다 (주기적 스캔과
+            # 같은 결). 기본 설정 '마운트 이상 시 스캔 보류'가 꺼져 있으면
+            # 확인하지 않는다. 새로고침만·비우기만은 스캔과 충돌하지 않아
+            # 기존 건너뜀 가드와 같은 범위(스캔 포함 동작)로만 적용한다.
+            if guard_applies and ShyniBackend.mount_hold_skip(sec.get('path', '')):
+                item = ModelTrashItem(name, key, title, mode, action)
+                item.finish('skipped', '마운트 이상으로 건너뜀 — 다음 회차에 다시 실행합니다')
+                logger.info(f'[휴지통 스캔] {title}: 마운트 이상으로 건너뜀')
+                continue
+
             item = ModelTrashItem(name, key, title, mode, action)
             item.save()
             status, message = 'done', ''

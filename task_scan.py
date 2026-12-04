@@ -180,7 +180,8 @@ class Task:
         try:
             summary = ModelScanItem.summary_counts()
             summary['ts'] = time.time()
-            summary['mount_hold'] = ShyniBackend.mount_hold_state()
+            summary['mount_hold'] = (ShyniBackend.mount_hold_state()
+                                     if ShyniBackend.mount_hold_use() else None)
             P.ModelSetting.set('scan_summary_cache', json.dumps(summary))
         except Exception as e:
             logger.error(f'[Scan] 진행현황 캐시 저장 실패: {e}')
@@ -218,8 +219,9 @@ class Task:
         # 마운트 보류 (2단계) — 마운트가 죽어 있으면 이번 주기 전송을 통째로 건너뛴다.
         # 항목은 건드리지 않는다 (파일체크 횟수·전송 오류 횟수 소모 없음).
         # READY가 없을 때는 확인할 것도 없어 비용이 0이다.
+        # 기본 설정 '마운트 이상 시 스캔 보류'가 꺼져 있으면 확인하지 않는다 (0.9.13).
         if items:
-            if ShyniBackend.mount_dead(items[0].target):
+            if ShyniBackend.mount_hold_skip(items[0].target):
                 ShyniBackend.set_mount_hold(True, items[0].target)
                 Task._set_stage('scan_send_stage', 'idle')
                 return cycle_idle

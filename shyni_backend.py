@@ -447,8 +447,31 @@ class ShyniBackend:
     # 죽은 FUSE 마운트 안의 어떤 경로든 stat이 ENOTCONN(107)을 내고, 마운트가 살아
     # 있는데 경로만 없으면 FileNotFoundError가 나므로 둘을 구분할 수 있다.
     MOUNT_HOLD_KEY = 'scan_mount_hold'
+    # 보류 사용 여부 설정 키 — 기본 설정 '마운트 이상 시 스캔 보류' 항목.
+    MOUNT_HOLD_USE_KEY = 'base_mount_hold_use'
     _MOUNT_PROBE_TTL = 120
     _mount_probe_cache = {'at': 0, 'dead': False}
+
+    @staticmethod
+    def mount_hold_use():
+        """마운트 보류 사용 여부 — 기본 설정 항목을 읽는다.
+        키가 없으면 켬으로 취급한다 (0.9.12 동작이 기본값).
+        get_bool_direct는 없는 키를 False로 돌려주므로 여기서는
+        get_direct로 직접 읽어 None을 구분한다."""
+        try:
+            from .setting_io import get_direct
+            val = get_direct(ShyniBackend.MOUNT_HOLD_USE_KEY)
+            return True if val is None else (val == 'True')
+        except Exception:
+            return True
+
+    @staticmethod
+    def mount_hold_skip(path):
+        """마운트 보류로 건너뛸지 — 설정이 켜져 있고 마운트가 죽어 있으면 True.
+        스캔 목록 전송·주기적 스캔·휴지통 스캔이 같은 판정을 쓴다."""
+        if not ShyniBackend.mount_hold_use():
+            return False
+        return ShyniBackend.mount_dead(path)
 
     @staticmethod
     def mount_dead(path):
@@ -517,10 +540,12 @@ class ShyniBackend:
     def _mount_hold_requeue(db_item, st):
         """마운트 때문에 실패한 항목을 재전송 횟수 미소모로 되돌린다.
         마운트가 죽어 있으면 경로 실패를 믿을 수 없다 — shyni가 못 본 것은
-        경로 탓이 아니라 마운트 탓이다. NOT_FIND_IN_LIBRARY도 같은 이유로
+        경로 문제가 아니라 마운트 문제다. NOT_FIND_IN_LIBRARY도 같은 이유로
         되돌린다 (섹션 자체가 없는 NOT_FIND_LIBRARY는 제외).
         확인 결과는 전송 주기가 남긴 최근 120초 캐시만 쓴다 — 여기서
         stat을 다시 부르면 확정 주기가 항목마다 마운트를 건드린다."""
+        if not ShyniBackend.mount_hold_use():
+            return False
         if st not in ShyniBackend.RETRYABLE_FAIL and st != 'NOT_FIND_IN_LIBRARY':
             return False
         if ShyniBackend.mount_dead_cached() is not True:
@@ -566,9 +591,9 @@ class ShyniBackend:
         자동 재전송 횟수(auto_retry_count)만 되돌리지 않고 1 올린다.
         상한을 다 썼거나 일시 실패가 아니면 False를 돌려주고, 호출부가
         실패로 확정한다.
-        charge=False면 횟수를 올리지 않는다 — 마운트 탓 실패(_mount_hold_requeue)
+        charge=False면 횟수를 올리지 않는다 — 마운트 문제로 생긴 실패(_mount_hold_requeue)
         는 재전송 횟수를 쓰지 않는다. force=True는 NOT_FIND_IN_LIBRARY처럼
-        평소에는 재전송하지 않는 결과도 마운트 탓일 때 되돌리게 한다."""
+        평소에는 재전송하지 않는 결과도 마운트 문제일 때 되돌리게 한다."""
         if st not in ShyniBackend.RETRYABLE_FAIL and not force:
             return False
         count = getattr(db_item, 'auto_retry_count', None) or 0

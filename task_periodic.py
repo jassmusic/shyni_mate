@@ -2036,8 +2036,9 @@ class TaskPeriodic:
                 return False
             # 마운트 보류 (2단계) — 마운트가 죽어 있으면 스캔을 시작하지 않고
             # 건너뜀으로 끝낸다 (실패가 아니다 — 다음 회차에 다시 실행된다).
+            # 기본 설정 '마운트 이상 시 스캔 보류'가 꺼져 있으면 확인하지 않는다 (0.9.13).
             from .shyni_backend import ShyniBackend
-            if ShyniBackend.mount_dead(sec.get('path', '')):
+            if ShyniBackend.mount_hold_skip(sec.get('path', '')):
                 item.finish('skipped', '마운트 이상으로 건너뜀 — 다음 회차에 다시 실행합니다')
                 return False
             scan_started = _now_text()
@@ -2105,7 +2106,7 @@ class TaskPeriodic:
             apply_scan_result(item, job_id, stats, vfs_duration,
                               scan_duration, pre_max_id, key,
                               relay_total=relay_total)
-            if ShyniBackend.mount_dead(sec.get('path', '')):
+            if ShyniBackend.mount_hold_skip(sec.get('path', '')):
                 item.finish('skipped', '스캔 실패 — 마운트 이상으로 보류합니다. 다음 회차에 다시 실행합니다')
             else:
                 item.finish('failed', sres['message'])
