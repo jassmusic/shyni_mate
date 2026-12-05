@@ -65,6 +65,7 @@ class ModelScanItem(ModelBase):
     fail_reason = db.Column(db.String)  # 실패 사유 (전송 단계 오류 등) — 목록 표시용
     send_error_count = db.Column(db.Integer)  # 전송 단계 오류가 연속된 횟수 — 상한(5회)을 넘기면 실패로 확정한다
     auto_retry_count = db.Column(db.Integer)  # 일시 실패로 자동 재전송한 횟수 — 상한(AUTO_RETRY_MAX)을 다 쓰면 실패로 확정하고, 수동 리셋하면 0으로 되돌린다
+    stale_retry_count = db.Column(db.Integer)  # 옛 job의 실패를 받아 재대기한 횟수 — 상한(STALE_RETRY_MAX)을 넘으면 평소 실패로 처리하고, 수동 리셋하면 0으로 되돌린다
     shyni_late_result = db.Column(db.String)  # 분석시간 초과로 실패 표시한 뒤 확인한 shyni job의 뒤늦은 결과 (FINISH/FAILED/GONE)
     shyni_late_finished_at = db.Column(db.DateTime)  # 뒤늦게 끝난 shyni job의 종료 시각
     shyni_late_checked_at = db.Column(db.DateTime)  # 뒤늦은 결과를 마지막으로 확인한 시각 (재확인 간격 조절용)

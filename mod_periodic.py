@@ -28,6 +28,20 @@ PICK_SORTS = ('default_asc', 'default_desc', 'name_asc', 'name_desc')
 PICK_SORT_KEY = 'jobs_lib_pick_sort'
 
 
+def _section_type_map():
+    """섹션 목록에서 key→종류 맵을 만든다. 섹션 목록은 현황 대시보드와
+    같은 경로(ModuleStatus._sections)로 가져온다 — 캐시가 있으면 그걸
+    쓰고, 없을 때만 샤이니에 한 번 물어본다."""
+    try:
+        sections, _err = ModuleStatus._sections()
+        if not sections:
+            return {}
+        return {str(d.get('key')): d.get('type')
+                for d in sections if d.get('key') is not None and d.get('type')}
+    except Exception:
+        return {}
+
+
 def _pending_card_dict(entry):
     """대기 항목 → 진행 카드 dict. stage='waiting'으로 렌더링돼
     기존 대기 카드와 같은 모양으로 나온다."""
@@ -620,6 +634,13 @@ class ModulePeriodic(PluginModuleBase):
                     cards.append(_pending_card_dict(entry))
             except Exception as e:
                 logger.warning(f'[Periodic] 대기 항목 카드 조회 실패: {e}')
+            # 라이브러리 아이콘용 종류 — 대시보드 캐시에서만 붙인다.
+            type_map = _section_type_map()
+            if type_map:
+                for card in cards:
+                    ctype = type_map.get(str(card.get('section_key') or ''))
+                    if ctype:
+                        card['section_type'] = ctype
             return jsonify({'ret': 'success', 'data': cards,
                             'last_error': get_last_start_error()})
         if sub == 'clear_start_error':

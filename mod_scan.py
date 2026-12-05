@@ -74,6 +74,8 @@ class ModuleScan(PluginModuleBase):
                             conn.execute(text('UPDATE scan_item SET send_attempt = COALESCE(filecheck_count, 0) WHERE send_attempt IS NULL'))
                         if 'auto_retry_count' not in cols:
                             conn.execute(text('ALTER TABLE scan_item ADD auto_retry_count INTEGER'))
+                        if 'stale_retry_count' not in cols:
+                            conn.execute(text('ALTER TABLE scan_item ADD stale_retry_count INTEGER'))
                         if 'vfs_done' not in cols:
                             conn.execute(text('ALTER TABLE scan_item ADD vfs_done BOOLEAN'))
                         if 'vfs_done_time' not in cols:
@@ -249,6 +251,7 @@ class ModuleScan(PluginModuleBase):
                 item.fail_reason = None
                 item.send_error_count = 0
                 item.auto_retry_count = 0
+                item.stale_retry_count = 0
                 item.shyni_late_result = None
                 item.shyni_late_finished_at = None
                 item.shyni_late_checked_at = None

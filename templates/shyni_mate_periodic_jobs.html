@@ -105,6 +105,22 @@ function stageLabel(stage) {
 // 동작 코드 → 한글 — 대시보드 카드는 action_label이 없어 action 코드만 온다.
 var ACTION_LABELS = {scan: '스캔', refresh: '새로고침', refresh_scan: '새로고침 후 스캔'};
 
+// 라이브러리 종류 아이콘 — 현황 대시보드·건강도와 같은 모양을 쓴다.
+function smIcon(name, color, size) {
+  var P = {
+    server: '<rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/>',
+    hdd: '<path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01M10 16h.01"/>',
+    film: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/>',
+    tv: '<rect x="2" y="7" width="20" height="14" rx="2"/><path d="m17 2-5 5-5-5"/>',
+    music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    book: '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>'
+  };
+  var sz = size || 15;
+  return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" fill="none" stroke="' + (color || '#4a5568') + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px; margin-right:6px"><g transform="translate(0 1.92) scale(1 0.84)">' + (P[name] || '') + '</g></svg>';
+}
+var CARD_TYPE_ICONS = {'movie': 'film', 'show': 'tv', 'artist': 'music', 'book': 'book', 'photo': 'image'};
+
 // 시각 'YYYY-MM-DD HH:MM:SS' → 시:분만 — 카드 두 번째 줄용.
 // 형식이 다르면 원본을 그대로 쓴다.
 function fmtHM(t) {
@@ -241,7 +257,8 @@ function renderCurrentBox() {
     }
     str += '<div style="border:1px solid #ddd; border-radius:6px; padding:8px 10px; margin-bottom:8px; background:#f9f9f9">';
     str += '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px">';
-    str += '<div style="font-size:14px; min-width:0">' + (isWaiting ? '⏳ ' : '🔄 ') + title + (isWaiting ? ' · <strong>대기중</strong>' : ' · <strong>' + stageLabel(cur.stage) + '</strong>');
+    var typeIcon = (cur.section_type && CARD_TYPE_ICONS[cur.section_type]) ? smIcon(CARD_TYPE_ICONS[cur.section_type], null, 16) : '';
+    str += '<div style="font-size:14px; min-width:0">' + (typeIcon || (isWaiting ? '⏳ ' : '🔄 ')) + title + (isWaiting ? ' · <strong>대기중</strong>' : ' · <strong>' + stageLabel(cur.stage) + '</strong>');
     if (prog) str += '<div style="font-size:13px; color:#555; margin-top:2px">' + prog.substring(3) + '</div>';
     var bits = [];
     var actLabel = cur.action_label || ACTION_LABELS[cur.action] || '';

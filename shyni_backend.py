@@ -299,6 +299,13 @@ class ShyniBackend:
     # 리셋해야 했고, 리셋 후에는 대부분 1~3분 만에 완료됐다 — 그 리셋을
     # 스스로 하게 하는 장치다.
     AUTO_RETRY_MAX = 2
+    # 옛 job 거르기 — 확인 단계에서 job이 실패로 답했을 때, 그 job이 이번
+    # 전송보다 먼저 시작된 것이면 이 항목의 결과가 아니므로 받지 않고
+    # 다시 보낸다. 옛 job에 걸린 횟수가 이 상한을 넘으면 평소 실패로
+    # 처리한다 (샤이니가 같은 옛 job만 계속 돌려주는 경우의 무한 반복 방지).
+    STALE_RETRY_MAX = 2
+    # 시작 시각 비교의 여유(초) — 전송 직후 시작된 정상 job이 걸리지 않게 둔다.
+    STALE_MARGIN_SEC = 60
 
     @staticmethod
     def _metadata_info_for(db_item, metadata_id):
@@ -584,7 +591,7 @@ class ShyniBackend:
         # RUNNING/None → READY 유지, 다음 filecheck 주기에 재판정
 
     @staticmethod
-    def _auto_retry(db_item, st, charge=True, force=False):
+    def _auto_retry(db_item, st, charge=True, force=False, stale=False):
         """일시 실패면 항목을 초기 상태로 되돌려 스스로 다시 전송하게 한다.
 
         필드 정리는 수동 리셋(mod_scan의 reset_items)과 같은 집합이다 —
@@ -634,13 +641,42 @@ class ShyniBackend:
         db_item.reset_done = True
         db_item.reset_time = datetime.now()
         db_item.set_status('READY', save=True)
-        if charge:
+        if stale:
+            logger.warning(f'[Shyni] 옛 job 결과({st})로 자동 재대기: item={db_item.id} '
+                           f'mode={db_item.mode} 재전송 횟수 미소모')
+        elif charge:
             logger.warning(f'[Shyni] 일시 실패({st})로 자동 재전송 대기: item={db_item.id} '
                            f'mode={db_item.mode} 재시도 {count + 1}/{ShyniBackend.AUTO_RETRY_MAX}')
         else:
             logger.warning(f'[Shyni] 마운트 이상({st})으로 자동 재대기: item={db_item.id} '
                            f'mode={db_item.mode} 재전송 횟수 미소모')
         return True
+
+    @staticmethod
+    def _requeue_if_stale(item, started):
+        """이번 전송보다 먼저 시작된 옛 job의 실패는 받지 않고 다시 보낼 수 있게 되돌린다.
+
+        같은 경로에 걸려 있던 옛 job이 샤이니에서 돌아오는 경우가 있다
+        (2026-12-05 실측: 주기적 스캔이 만든 폴더 job에 항목이 연결돼
+        사고 당시의 실패가 그대로 확정됐다). job 시작 시각이 이번 전송
+        시각보다 여유(STALE_MARGIN_SEC) 이상 이르면 옛 job으로 판정한다.
+        재대기는 자동 재전송 횟수를 쓰지 않되, 옛 job에 걸린 횟수
+        (stale_retry_count)가 상한을 넘으면 False를 돌려줘 평소 실패로
+        처리하게 한다."""
+        if not started or not item.process_start_time:
+            return False
+        if started >= item.process_start_time - timedelta(seconds=ShyniBackend.STALE_MARGIN_SEC):
+            return False
+        count = getattr(item, 'stale_retry_count', None) or 0
+        if count >= ShyniBackend.STALE_RETRY_MAX:
+            logger.warning(f'[Shyni] 옛 job 실패 반복 — 평소 실패로 처리: item={item.id} '
+                           f'job={item.shyni_job_id}')
+            return False
+        item.stale_retry_count = count + 1
+        logger.warning(f'[Shyni] 옛 job({item.shyni_job_id})의 실패는 받지 않음: item={item.id} '
+                       f'job 시작 {started} < 전송 {item.process_start_time} '
+                       f'({count + 1}/{ShyniBackend.STALE_RETRY_MAX})')
+        return ShyniBackend._auto_retry(item, 'FAILED', charge=False, force=True, stale=True)
 
     @staticmethod
     def _refresh_path(target):
@@ -848,6 +884,7 @@ class ShyniBackend:
             # job 시작 시각 기록 — analyze 정체 판정(게이트 제외)의 기준이 된다.
             # compat 응답의 started_at은 UTC 오프셋을 포함한 ISO 문자열이라
             # mate가 쓰는 로컬 naive 시각으로 바꿔 저장한다.
+            started = None
             raw_started = job.get('started_at')
             if raw_started:
                 try:
@@ -873,6 +910,10 @@ class ShyniBackend:
                 item.probe_received = None
                 item.probe_expected = None
             if job['status'] == 'failed':
+                # 옛 job 거르기 — 이번 전송보다 먼저 시작된 job의 실패는
+                # 이 항목의 결과가 아니므로 받지 않고 다시 보낸다.
+                if ShyniBackend._requeue_if_stale(item, started):
+                    return
                 item.shyni_status = 'FAILED'
                 item.shyni_phase = None
                 if item.process_finish_time is None:
