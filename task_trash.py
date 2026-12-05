@@ -12,6 +12,7 @@ from .setup import *
 from .shyni_backend import ShyniBackend
 from .task_periodic import (CANCEL_RESULT_MESSAGE, _cancel_shyni_scan,
                             _extract_job_id, _fetch_compat_job,
+                            _job_is_receipt,
                             _record_scan_progress, _scan_poll_outcome,
                             _stat_int, _write_status,
                             apply_scan_result, scan_summary_text)
@@ -1038,6 +1039,16 @@ def _wait_job(url, token, job_id, timeout=None, poll_sec=SCAN_POLL_SEC,
                             f'스캔 상태가 idle입니다 — 계속 확인합니다 '
                             f'(섹션 {section_key})')
                     elif time.time() - idle_since >= allow:
+                        if _job_is_receipt(job):
+                            # 영수증 job이 가리키던 먼저 돌던 스캔이
+                            # 끝난 것이다 — 완료로 넘기고, 실제 결과는
+                            # 호출부의 개수 확인이 판정한다.
+                            logger.info(
+                                f'[휴지통] 먼저 돌던 스캔이 끝나 완료로 '
+                                f'정리합니다 (섹션 {section_key}, '
+                                f'job {job_id})')
+                            return {'result': 'done', 'job': job,
+                                    'duration': int(time.time() - t0)}
                         logger.warning(
                             f'[휴지통] job {job_id} — shyni 스캔 상태가 '
                             f'idle로 {_fmt_wait(allow)} 이상 계속돼 중단으로 '

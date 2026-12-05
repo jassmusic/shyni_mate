@@ -343,6 +343,10 @@ function make_list(data) {
       // 완료됐는데 앨범 정보가 없는 항목 — 이유가 확인된 경우와 구분해 표시한다
       var noteTxt = (mi0 && mi0.no_meta_reason == 'subfolder')
         ? '메타 정보 없음 — 하위 폴더(CD1 등) 대상이라 앨범 정보를 불러올 수 없습니다'
+        : (mi0 && mi0.no_meta_reason == 'parent')
+        ? '메타 정보 없음 — 상위 폴더(아티스트 등) 대상이라 앨범 정보를 표시할 수 없습니다'
+        : (mi0 && mi0.no_meta_reason == 'failed')
+        ? '메타 정보를 불러오지 못했습니다 — 조회에 실패해 다시 확인합니다'
         : '메타 정보 없음';
       str += j_row_start();
       str += j_col(3, '');

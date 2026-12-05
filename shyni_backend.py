@@ -370,6 +370,18 @@ class ShyniBackend:
         db_item.meta_info = meta
 
     @staticmethod
+    def _mark_meta_failed(db_item):
+        """메타 정보 조회가 실패했을 때 기록한다 — 확인 완료(meta_checked)는
+        찍지 않아 백필이 다음 주기에 다시 조회하고, 목록에는 '메타 정보 없음'이
+        아니라 불러오지 못한 것으로 표시된다."""
+        meta = [dict(m) if isinstance(m, dict) else m for m in (db_item.meta_info or [])]
+        if not meta or not isinstance(meta[0], dict):
+            meta = [{'name': '', 'summary': ''}]
+        meta[0].pop('meta_checked', None)
+        meta[0]['no_meta_reason'] = 'failed'
+        db_item.meta_info = meta
+
+    @staticmethod
     def _section_of(db_item):
         """항목이 속한 섹션(라이브러리) 번호. metadata_by_path에 section을
         함께 넘기면 shyni가 (library_id, file_path) 인덱스로 바로 찾아,
@@ -440,14 +452,30 @@ class ShyniBackend:
                                params=ShyniBackend._by_path_params(path, section),
                                headers=headers, timeout=timeout)
             if res.status_code == 200:
-                ShyniBackend._apply_album_info(db_item, (res.json() or {}).get('metadata_id'))
-                ShyniBackend._mark_meta_checked(db_item, None)
+                data = res.json() or {}
+                if data.get('metadata_type') == 8:
+                    # 아티스트 같은 상위 폴더 — 보여 줄 앨범이 하나가 아니라
+                    # 앨범 정보 없음으로 종결한다 (이유 'parent')
+                    ShyniBackend._mark_meta_checked(db_item, 'parent')
+                    return
+                ShyniBackend._apply_album_info(db_item, data.get('metadata_id'))
+                meta0 = (db_item.meta_info or [{}])[0]
+                if isinstance(meta0, dict) and meta0.get('album_title'):
+                    ShyniBackend._mark_meta_checked(db_item, None)
+                else:
+                    # 조회는 됐지만 정보를 못 채웠다 — 실패로 기록하고
+                    # 종결하지 않아 백필이 다시 조회하게 한다
+                    ShyniBackend._mark_meta_failed(db_item)
                 return
             reason = 'subfolder' if ShyniBackend._parent_album_resolves(
                 url, headers, path, timeout, section) else None
             ShyniBackend._mark_meta_checked(db_item, reason)
         except Exception as e:
             logger.warning(f'[Shyni] 앨범 정보 조회 실패(무시): item={db_item.id} {e}')
+            try:
+                ShyniBackend._mark_meta_failed(db_item)
+            except Exception:
+                pass
 
     # ── 마운트 보류 (2단계) ──
     # 마운트가 죽으면(ENOTCONN) 전송을 멈추고 큐를 보존한다. 판정은 os.stat 한 번이다:
@@ -675,6 +703,54 @@ class ShyniBackend:
         item.stale_retry_count = count + 1
         logger.warning(f'[Shyni] 옛 job({item.shyni_job_id})의 실패는 받지 않음: item={item.id} '
                        f'job 시작 {started} < 전송 {item.process_start_time} '
+                       f'({count + 1}/{ShyniBackend.STALE_RETRY_MAX})')
+        return ShyniBackend._auto_retry(item, 'FAILED', charge=False, force=True, stale=True)
+
+    @staticmethod
+    def _adopted_scan_running(item, stats, job):
+        """already_running 영수증이 가리키는 먼저 돌던 스캔이 아직 도는지.
+
+        섹션 스캔 상태를 그때그때 확인하는 것이 정본이다. 확인할 수
+        없으면 job에 동봉된 스냅샷을 보되, job이 끝난 지 10분이 지난
+        스냅샷은 그사이 스캔이 끝났을 수 있어 근거로 쓰지 않는다."""
+        live = None
+        try:
+            from .shyni_admin import api_scan_status
+            live = api_scan_status(item.section_id)
+        except Exception:
+            live = None
+        if live is not None:
+            return live.get('status') == 'scanning'
+        snap = stats.get('scan_status') or {}
+        if snap.get('status') != 'scanning':
+            return False
+        finished = job.get('finished_at')
+        if finished:
+            try:
+                fin = datetime.fromisoformat(str(finished).replace('Z', '+00:00'))
+                if fin.tzinfo is not None:
+                    fin = fin.astimezone().replace(tzinfo=None)
+                if datetime.now() - fin > timedelta(minutes=10):
+                    return False
+            except Exception:
+                pass
+        return True
+
+    @staticmethod
+    def _requeue_if_adopted_ended(item):
+        """먼저 돌던 스캔이 끝나 이어받을 job이 없을 때 다시 대기열로.
+
+        영수증 job의 completed는 실제 결과가 아니므로 받지 않는다.
+        재대기는 자동 재전송 횟수를 쓰지 않되, 옛 job 거르기와 같은
+        상한(stale_retry_count)으로 반복을 막는다 — 상한을 넘으면
+        False를 돌려줘 호출부가 실패로 확정하게 한다."""
+        count = getattr(item, 'stale_retry_count', None) or 0
+        if count >= ShyniBackend.STALE_RETRY_MAX:
+            logger.warning(f'[Shyni] already_running 재대기 상한 초과: item={item.id} '
+                           f'job={item.shyni_job_id}')
+            return False
+        item.stale_retry_count = count + 1
+        logger.warning(f'[Shyni] 먼저 돌던 스캔이 끝나 재대기: item={item.id} '
                        f'({count + 1}/{ShyniBackend.STALE_RETRY_MAX})')
         return ShyniBackend._auto_retry(item, 'FAILED', charge=False, force=True, stale=True)
 
@@ -926,10 +1002,31 @@ class ShyniBackend:
             item.shyni_status = 'ERROR'
             return
         if not waiting_refresh:
+            stats = job.get('stats') or {}
+            if stats.get('status') == 'already_running':
+                # 이 job은 실제 스캔이 아니라 '먼저 돌고 있는 스캔이 있다'는
+                # 영수증이다 — completed로 찍혀 있어도 스캔 결과는 아직 없다.
+                # 먼저 돌던 스캔이 끝나기 전에는 완료로 확정하지 않는다
+                # (2026-12-05 실측: Mariah Carey 항목이 등록 0건인 채
+                # 1초 만에 완료로 닫혔다).
+                if ShyniBackend._adopted_scan_running(item, stats, job):
+                    item.shyni_phase = 'adopted'
+                    return
+                # 먼저 돌던 스캔이 끝났는데 이어받을 job이 없으면, 결과를
+                # 실제 job으로 판정받도록 다시 대기열에 넣는다.
+                if ShyniBackend._requeue_if_adopted_ended(item):
+                    return
+                item.shyni_status = 'FAILED'
+                item.fail_reason = '먼저 돌던 스캔과 겹쳐 결과를 확인하지 못했습니다'
+                item.shyni_phase = None
+                if item.process_finish_time is None:
+                    item.process_finish_time = datetime.now()
+                logger.warning(f'[Shyni] already_running 반복으로 실패 처리: item={item.id} '
+                               f'job={item.shyni_job_id}')
+                return
             item.shyni_status = 'FINISH'
             # 완료 판정: 스캔은 됐지만 신규 등록이 없었으면 '이미 반영됨'으로 구분한다
             # (plex_mate의 FINISH_ADD_ALREADY_IN_DB에 해당 — 상태값은 FINISH_SHYNI 그대로).
-            stats = job.get('stats') or {}
             if stats.get('total') is not None:
                 item.in_library = (stats.get('new') == 0 and stats.get('total') > 0)
             item.shyni_phase = None
@@ -980,7 +1077,7 @@ class ShyniBackend:
             return False
         if str(item.shyni_job_id or '').startswith('refresh-scan:'):
             return False
-        if item.shyni_phase in ('probe_assembling', 'queued'):
+        if item.shyni_phase in ('probe_assembling', 'queued', 'adopted'):
             return False
         started = item.shyni_started_at or item.process_start_time
         if started is None:
@@ -1105,7 +1202,10 @@ class ShyniBackend:
         0.9.10부터 확정(finalize)이 저장 직후 바로 채우므로, 여기 오는
         항목은 그 조회가 실패해 확인 표시(meta_checked)가 안 남은
         경우뿐이다. 파일체크 주기마다 조금씩 나눠 한 번 더 조회하고,
-        그래도 안 되면 확인한 것으로 표시해 다시 보지 않는다."""
+        그래도 안 되면 확인한 것으로 표시해 다시 보지 않는다.
+        단, 조회 실패('failed')로 기록된 항목은 종결하지 않는다 —
+        실패는 서버가 느린 동안의 일시적인 결과일 수 있어, 다음 주기에
+        다시 조회해 회복되면 그때 앨범 정보를 채운다."""
         try:
             if not ShyniBackend.enabled():
                 return
@@ -1141,12 +1241,14 @@ class ShyniBackend:
                     if item is None:
                         continue
                     ShyniBackend._enrich_by_path(item, timeout_cap=20)
-                    # 조회 자체가 실패해 표시가 안 남은 항목도 이번 확인으로 종결한다
-                    # (이유가 확인 안 된 일반 표시로 남는다)
+                    # 표시가 안 남은 항목은 이번 확인으로 종결한다 — 단, 조회
+                    # 실패('failed')로 남은 항목은 종결하지 않고 다음 주기에
+                    # 다시 조회한다 (서버가 회복되면 그때 채워진다)
                     meta = item.meta_info or []
                     first = meta[0] if meta and isinstance(meta[0], dict) else {}
                     if not first.get('meta_checked'):
-                        ShyniBackend._mark_meta_checked(item, None)
+                        if first.get('no_meta_reason') != 'failed':
+                            ShyniBackend._mark_meta_checked(item, None)
                     done += 1
                 if done:
                     F.db.session.commit()

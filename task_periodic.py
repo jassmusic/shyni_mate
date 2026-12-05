@@ -210,6 +210,14 @@ def _extract_job_id(res):
     return None
 
 
+def _job_is_receipt(job):
+    """먼저 돌고 있는 스캔이 있어 생긴 영수증 job인지 — 순수 함수.
+
+    이런 job은 completed로 찍혀 있어도 실제 스캔 결과가 아니라,
+    먼저 돌던 스캔의 진행 스냅샷만 동봉돼 있다 (2026-12-05 실측)."""
+    return ((job or {}).get('stats') or {}).get('status') == 'already_running'
+
+
 def _scan_poll_outcome(status_code, job):
     """job 조회 1회 결과 판정 — 순수 함수(하니스 검증용).
     ('done'|'failed'|'cancelled'|'not_found'|'wait', 메시지)를 돌려준다.
@@ -222,6 +230,14 @@ def _scan_poll_outcome(status_code, job):
         return 'wait', ''
     status = (job or {}).get('status')
     if status == 'completed':
+        # 먼저 돌고 있는 스캔이 있어 생긴 영수증 job은 completed로
+        # 찍혀 있어도 실제 결과가 아니다 — 동봉된 스냅샷이 스캔
+        # 진행 중이라고 하면 계속 기다린다 (2026-12-05 실측).
+        stats = (job or {}).get('stats') or {}
+        if _job_is_receipt(job):
+            snap = stats.get('scan_status') or {}
+            if snap.get('status') == 'scanning':
+                return 'wait', ''
         return 'done', '스캔이 완료됐습니다.'
     if status == 'failed':
         from . import shyni_admin
@@ -2554,6 +2570,27 @@ class TaskPeriodic:
                                 f'shyni 스캔 상태가 idle입니다 — 계속 '
                                 f'확인합니다 (섹션 {section_key})')
                         elif time.time() - idle_since >= allow_sec:
+                            if _job_is_receipt(job):
+                                # 영수증 job이 가리키던 먼저 돌던 스캔이
+                                # 끝난 것이다 — 보내려던 스캔은 그 스캔으로
+                                # 끝난 것으로 보고, 통계는 마지막 스캔
+                                # 상태(종료 시점 값)를 쓴다.
+                                final = None
+                                try:
+                                    from . import shyni_admin
+                                    final = shyni_admin.api_scan_status(
+                                        section_key)
+                                except Exception:
+                                    final = None
+                                logger.info(
+                                    f'[주기적 스캔] 먼저 돌던 스캔이 끝나 '
+                                    f'완료로 정리합니다 (섹션 {section_key}, '
+                                    f'job {job_id})')
+                                return {'status': 'done',
+                                        'message': '먼저 돌던 스캔이 끝나 완료로 정리했습니다.',
+                                        'job_id': job_id,
+                                        'stats': final or job.get('stats') or {},
+                                        'duration': int(time.time() - t0)}
                             logger.warning(
                                 f'[주기적 스캔] job {job_id} — shyni 스캔 '
                                 f'상태가 idle로 {_fmt_wait(allow_sec)} 이상 '
