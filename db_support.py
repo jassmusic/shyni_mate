@@ -681,6 +681,30 @@ def metadata_info(metadata_id):
         conn.close()
 
 
+def episode_info_by_path(library_id, file_path):
+    """파일에 연결된 에피소드(유형 4) 행을 읽는다. 에피소드가 아니면 None.
+    실측(2026-12-07): 쇼 라이브러리(10~15)의 parts는 유형 4만, 영화(44)는
+    유형 1만, 음악(1·2)은 유형 10만, 도서(9)는 유형 102만 가리킨다.
+    그래서 유형 4가 아니면 영화·음악·도서 파일로 보고 그대로 둔다.
+    제목·소개가 비어 있어도 행은 돌려준다 — 없는 쪽은 호출하는 쪽에서
+    '에피소드 메타 정보가 없습니다'로 표시한다."""
+    # 완료 확정(finalize) 경로에서도 불리는 조회라 실행 상한이 반드시
+    # 있어야 한다 — id 단건 조회라 15초면 충분하다.
+    conn = connect(statement_timeout=15000)
+    try:
+        cur = conn.cursor()
+        cur.execute('SELECT mi.id, mi.metadata_type, mi.title, mi.summary, mi.thumb_url '
+                    'FROM media_parts mp JOIN metadata_items mi ON mi.id = mp.metadata_item_id '
+                    'WHERE mp.library_id = %s AND mp.file_path = %s AND mp.deleted_at IS NULL',
+                    (library_id, file_path))
+        row = cur.fetchone()
+        if not row or row[1] != 4:
+            return None
+        return {'id': row[0], 'title': row[2], 'summary': row[3], 'thumb_url': row[4]}
+    finally:
+        conn.close()
+
+
 def list_sessions():
     """전 사용자 세션 목록 (Relay). 마지막 활동 순.
     [{id, user, is_admin, device_name, app_name,

@@ -8,13 +8,15 @@
 <nav>
   {{ macros.m_tab_head_start() }}
     {{ macros.m_tab_head('basic', '기본', true) }}
-    {{ macros.m_tab_head('timeout', '고급 설정', false) }}
     {{ macros.m_tab_head('db', 'DB', false) }}
   {{ macros.m_tab_head_end() }}
 </nav>
 <form id='setting'>
   <div class="tab-content" id="nav-tabContent">
     {{ macros.m_tab_content_start('basic', true) }}
+      {{ macros.setting_checkbox('scan_shyni_use', 'Shyni 연동 사용', value=arg['scan_shyni_use'], desc=['켜 두시면 목록에 올라온 항목을 shyni로 전송해 처리합니다.', '끄면 준비 중인 항목은 보류가 됩니다. 다시 켜도 자동으로 처리되지 않으니, 스캔 목록에서 보류를 해제해 주세요.', '파일 대기 시간과 샤이니 경로 매핑은 기본 설정의 스캔 전역 설정에서 정합니다.']) }}
+      {{ macros.m_hr() }}
+
       {{ macros.setting_input_int('scan_max_scan_count', '동시 스캔 수', min=1, max=20, value=arg['scan_max_scan_count'], desc=['기본값 2 · 단위: 개', '한 번에 shyni로 전송해 동시에 실행할 스캔 수입니다. 항목마다 VFS 새로고침 → 스캔 전송 → 결과 확인 순서로 진행하고, 동시 스캔 수까지 함께 실행합니다.', '서버 부하가 걱정되시면 1로 줄여서 사용하셔도 됩니다.']) }}
       {{ macros.setting_input_int('scan_filecheck_thread_interval', '파일체크 주기', value=arg['scan_filecheck_thread_interval'], desc=['기본값 60초 · 단위: 초', '새로 들어온 항목이 있는지 확인하는 간격입니다.']) }}
       {{ macros.m_hr() }}
@@ -23,9 +25,7 @@
       <div id="scan_use_vfs_refresh_div" class="collapse">
       {{ macros.setting_checkbox('scan_vfs_use_async', 'VFS 비동기 사용', value=arg['scan_vfs_use_async'], desc=['기본값: 켜짐', '켜면 새로고침 작업을 걸어 두고, 완료를 확인하면서 기다립니다. 끄면 새로고침이 끝날 때까지 기다리는 동기 방식으로 진행합니다.', '비동기 방식으로 새로고침이 반복해서 실패하면, 끄고 동기 방식으로 사용해 보세요.']) }}
       </div>
-      {{ macros.m_hr() }}
-
-      {{ macros.setting_checkbox('scan_shyni_use', 'Shyni 연동 사용', value=arg['scan_shyni_use'], desc=['켜 두시면 목록에 올라온 항목을 shyni로 전송해 처리합니다.', '끄면 준비 중인 항목은 보류가 됩니다. 다시 켜도 자동으로 처리되지 않으니, 스캔 목록에서 보류를 해제해 주세요.', '파일 대기 시간과 샤이니 경로 매핑은 기본 설정의 스캔 전역 설정에서 정합니다.']) }}
+      {{ macros.setting_input_int('base_timeout_vfs_rc', 'VFS 새로고침 제한 시간', value=arg['base_timeout_vfs_rc'], desc=['기본값 600초 · 단위: 초', '스캔 전에 새 파일을 잘 찾을 수 있게, rclone에게 폴더를 한 번 새로 읽어 달라고 할 때 적용되는 제한 시간입니다.', '폴더가 클 경우를 대비하여 기본 값을 600초로 넉넉하게 지정해두었습니다.']) }}
       {{ macros.m_hr() }}
 
       {{ macros.setting_input_int('scan_probe_timeout_sec', '반영 여부 확인 제한 시간', value=arg['scan_probe_timeout_sec'], desc=['기본값 60초 · 단위: 초', '반영 여부 확인은 리셋한 항목을 다시 처리할 때만 전송 전에 합니다. 일반 항목은 확인 없이 바로 전송합니다.', '이미 라이브러리에 반영돼 있는지 shyni에 확인하는 조회가 끝날 때까지 기다리는 최대 시간입니다. 이 조회는 환경에 따라 수십 초 이상 걸릴 수 있습니다.']) }}
@@ -36,34 +36,6 @@
       {{ macros.info_text_big('', '<테스트>', '')}}
       {{ macros.setting_input_textarea('scan_manual_target', '스캔 타겟 파일 또는 폴더',  col=12, value=arg['scan_manual_target']) }}
       {{ macros.setting_buttons([['add_btn', '추가'], ['remove_file_btn', '파일 삭제'], ['remove_folder_btn', '폴더 삭제'], ['refresh_btn', '메타새로고침 모드']]) }}
-    {{ macros.m_tab_content_end() }}
-
-    {{ macros.m_tab_content_start('timeout', false) }}
-      <div style="margin:2px 0 12px 0">
-        <label style="font-size:13px; color:#555; cursor:pointer; font-weight:normal; margin:0">
-          <input type="checkbox" id="timeout_unlock" name="tmp_timeout_unlock" style="vertical-align:-2px"> <strong>활성화</strong>
-          <span style="color:#888; margin-left:6px">값을 변경하려면 체크하세요.</span>
-        </label>
-      </div>
-      {{ macros.setting_input_int('base_timeout_vfs_rc', 'VFS 새로고침 제한 시간', value=arg['base_timeout_vfs_rc'], desc=['기본값 600초 · 단위: 초', '스캔 전에 새 파일을 잘 찾을 수 있게, rclone에게 폴더를 한 번 새로 읽어 달라고 할 때 적용되는 제한 시간입니다.', '폴더가 클 경우를 대비하여 기본 값을 600초로 넉넉하게 지정해두었습니다.']) }}
-      <hr style="margin:2px 0 14px 0; border:0; border-top:1px solid #ddd">
-      <div style="font-size:13px; color:#555; line-height:1.7; margin:4px 0 14px 0">
-        <strong>왜 따로 있나요?</strong><br>
-        평소에 자주 수정해야 할 값은 아닙니다. 문제가 생겼을 때만 한 번 검토해 보면 되는 값들이라, 기본 설정과 나눠 따로 탭으로 뒀습니다.<br>
-        <strong>왜 생긴 설정인가요?</strong><br>
-        SHYNI MATE는 shyni에게 스캔을 보내고, 끝났는지 확인하고, 결과를 알려주는 일을 쉬지 않고 반복합니다.
-        그런데 가끔 shyni가 답을 하지 않을 때가 있습니다. shyni가 재시작 중이거나, 결과를 받는 쪽(GDS tool 등)이 멈춰 있을 때입니다.
-        답이 올 때까지 그 자리에 멈춰 서 있다 보면, 그 멈춤 하나 때문에 스캔 처리가 장시간 멈춰 버린 적도 있었습니다.
-        그래서 이제는 각 단계마다 여기까지만 허용한다는 상한을 정해 뒀고, 그 상한을 조절하는 곳이 이 탭입니다.<br>
-        <strong>시간이 지나면 어떻게 되나요?</strong><br>
-        걱정하지 않으셔도 됩니다. 실패한 것으로 처리하지 않고 이번 차례만 건너뜁니다.
-        SHYNI MATE는 항목들을 한 차례 점검하고 파일체크 주기(기본 탭, 기본 60초)만큼 쉬었다가 다음 파일체크 주기를 시작하는데, 그때 자연스럽게 다시 시도합니다.
-        파일체크 주기를 바꾸면 이 간격도 함께 바뀝니다. 값을 조금 짧게 잡아도 항목이 사라지거나 잘못 처리되는 일은 없습니다.<br>
-        <strong>굳이 바꿀 일이 있나요?</strong><br>
-        대부분 없습니다. 기본값은 실제로 오래 쓰면서 문제가 없던 값들입니다.
-        shyni가 유난히 느린 환경이거나, 확인이 너무 오래 걸린다고 느끼실 때만 조금씩 조절해 보세요.<br>
-        앨범 정보를 불러올 때의 제한 시간은 기본 탭의 '반영 여부 확인 제한 시간'을 씁니다.
-      </div>
     {{ macros.m_tab_content_end() }}
 
     {{ macros.m_tab_content_start('db', false) }}
@@ -117,13 +89,6 @@ $(document).ready(function(){
     });
     return ok;
   };
-  // 고급 설정 탭 잠금 — 활성화에 체크해야 값을 바꿀 수 있다 (실수 방지)
-  var timeoutIds = ['#base_timeout_vfs_rc'];
-  function lockTimeoutFields(lock){
-    timeoutIds.forEach(function(s){ $(s).prop('readonly', lock).css('background-color', lock ? '#f5f5f5' : ''); });
-  }
-  lockTimeoutFields(true);
-  $('#timeout_unlock').change(function(){ lockTimeoutFields(!this.checked); });
 });
 
 $('#scan_use_vfs_refresh').change(function() {use_collapse('scan_use_vfs_refresh');});

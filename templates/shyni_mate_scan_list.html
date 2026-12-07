@@ -322,18 +322,25 @@ function make_list(data) {
     // DB에서 불러온 제목·설명은 가운데 열(경로 시작점)부터 행 끝까지 폭으로 보여 준다.
     // 가로는 그 폭 안에서 스크롤, 세로는 3줄까지만 보이고 스크롤한다 (표지는 위 가운데 영역)
     var mi0 = (data[i].meta_info != null && data[i].meta_info.length > 0) ? data[i].meta_info[0] : null;
-    if (mi0 && (mi0.album_title || mi0.summary)) {
+    if (mi0 && (mi0.album_title || mi0.summary || mi0.episode_meta_missing)) {
       var mi = mi0;
       var infoHtml = '';
       if (mi.album_title) {
         if (mi.info_kind == 'artist') {
           infoHtml += '<div>가수 : ' + mi.album_title + '</div>';
           if (mi.album_count != null) infoHtml += '<div style="color:#888; font-size:12.5px">앨범 ' + Number(mi.album_count).toLocaleString('en-US') + ' · 트랙 ' + Number(mi.track_count).toLocaleString('en-US') + '</div>';
+        } else if (mi.info_kind == 'episode') {
+          infoHtml += '<div>에피소드 : ' + mi.album_title + '</div>';
         } else {
           infoHtml += '<div>앨범 : ' + mi.album_title + (mi.album_year ? ' (' + mi.album_year + ')' : '') + '</div>';
         }
+      } else if (mi.info_kind == 'episode' && mi.episode_meta_missing == 'both') {
+        infoHtml += '<div>에피소드 메타 정보(제목,내용)가 없습니다.</div>';
+      } else if (mi.info_kind == 'episode' && mi.episode_meta_missing == 'title') {
+        infoHtml += '<div>에피소드 메타 정보(제목)가 없습니다.</div>';
       }
       if (mi.summary) infoHtml += '<pre style="overflow:auto; white-space:pre; max-width:100%; box-sizing:border-box; font-size:13px; line-height:20px; max-height:72px; margin:4px 0 0 0; border:1px solid #eee; border-radius:4px; padding:6px; background:#fafafa">' + mi.summary + '</pre>';
+      else if (mi.info_kind == 'episode' && mi.episode_meta_missing == 'summary') infoHtml += '<div style="color:#888; font-size:12.5px">에피소드 메타 정보(내용)가 없습니다.</div>';
       str += j_row_start();
       str += j_col(3, '');
       str += j_col(9, infoHtml);

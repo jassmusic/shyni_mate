@@ -306,6 +306,8 @@ class ShyniBackend:
     STALE_RETRY_MAX = 2
     # 시작 시각 비교의 여유(초) — 전송 직후 시작된 정상 job이 걸리지 않게 둔다.
     STALE_MARGIN_SEC = 60
+    # 영상 파일 확장자 — 쇼 파일의 메타를 에피소드로 보여 줄지 판정한다.
+    VIDEO_EXTS = {'.mp4', '.mkv', '.avi', '.ts', '.m2ts', '.mov', '.m4v'}
 
     @staticmethod
     def _metadata_info_for(db_item, metadata_id):
@@ -353,6 +355,50 @@ class ShyniBackend:
             logger.info(f"[Shyni] 앨범 정보 반영: item={db_item.id} title={info['title']}")
         except Exception as e:
             logger.warning(f'[Shyni] 앨범 정보 반영 실패(무시): item={db_item.id} {e}')
+
+    @staticmethod
+    def _apply_episode_info(db_item):
+        """영상 파일이면 파일에 연결된 에피소드 정보를 메타에 덮어쓴다.
+        에피소드(유형 4)가 아니면(영화·음악·도서) 그대로 둔다.
+        제목·소개는 실측한 그대로 쓰고, 없는 쪽은 episode_meta_missing에
+        기록해 목록에서 '에피소드 메타 정보(제목/내용)가 없습니다'로 보여 준다.
+        프로그램 정보로 채우지 않는다."""
+        try:
+            target = ShyniBackend.map_path(db_item.target)
+            if not target or os.path.splitext(target)[1].lower() not in ShyniBackend.VIDEO_EXTS:
+                return
+            section = ShyniBackend._section_of(db_item)
+            if not section:
+                return
+            from . import db_support
+            if not db_support.db_ready():
+                return
+            ep = db_support.episode_info_by_path(section, target)
+            if ep is None and target != db_item.target:
+                ep = db_support.episode_info_by_path(section, db_item.target)
+            if ep is None:
+                return
+            title = (ep.get('title') or '').strip()
+            summary = (ep.get('summary') or '').strip()
+            meta = [dict(m) for m in (db_item.meta_info or [{'name': '', 'summary': ''}])]
+            meta[0]['info_kind'] = 'episode'
+            meta[0]['album_title'] = title
+            meta[0]['album_year'] = None
+            meta[0]['summary'] = summary
+            if ep.get('thumb_url'):
+                meta[0]['thumb_url'] = ep['thumb_url']
+            if not title and not summary:
+                meta[0]['episode_meta_missing'] = 'both'
+            elif not title:
+                meta[0]['episode_meta_missing'] = 'title'
+            elif not summary:
+                meta[0]['episode_meta_missing'] = 'summary'
+            else:
+                meta[0].pop('episode_meta_missing', None)
+            db_item.meta_info = meta
+            logger.info(f"[Shyni] 에피소드 정보 반영: item={db_item.id} title={title!r} missing={meta[0].get('episode_meta_missing') or 'none'}")
+        except Exception as e:
+            logger.warning(f'[Shyni] 에피소드 정보 반영 실패(무시): item={db_item.id} {e}')
 
     @staticmethod
     def _mark_meta_checked(db_item, reason):
@@ -459,6 +505,11 @@ class ShyniBackend:
                     ShyniBackend._mark_meta_checked(db_item, 'parent')
                     return
                 ShyniBackend._apply_album_info(db_item, data.get('metadata_id'))
+                # 쇼는 프로그램이 아니라 해당 회차 정보를 보여 준다 —
+                # 에피소드 행이 있으면 제목·소개를 실측한 그대로 덮어쓰고
+                # 없는 쪽은 '에피소드 메타 정보가 없습니다'로 표시한다.
+                # 에피소드 행 자체가 없으면 영화·음악·도서 파일이므로 그대로 둔다.
+                ShyniBackend._apply_episode_info(db_item)
                 meta0 = (db_item.meta_info or [{}])[0]
                 if isinstance(meta0, dict) and meta0.get('album_title'):
                     ShyniBackend._mark_meta_checked(db_item, None)
@@ -848,6 +899,7 @@ class ShyniBackend:
             else:
                 time.sleep(20)
             ShyniBackend._apply_album_info(db_item, meta_id)
+            ShyniBackend._apply_episode_info(db_item)
             db_item.save()
             logger.info(f'[Shyni] 메타 새로고침(수동) 정보 반영: item={item_id} 변경 확인={changed}')
         except Exception as e:
@@ -871,6 +923,7 @@ class ShyniBackend:
             db_item.in_library = True
         meta_id = res.json()['metadata_id']
         ShyniBackend._apply_album_info(db_item, meta_id)
+        ShyniBackend._apply_episode_info(db_item)
         # 등록 대기 폴링이 다시 부르는 경우는 job_id(등록 회차 식별값)를 그대로 써서
         # 같은 새로고침 재전송이 중복으로 걸리지 않게 하고, 새 전송일 때만 시도 번호를 올린다.
         attempt = db_item.shyni_job_id or ShyniBackend._next_attempt(db_item)
