@@ -332,8 +332,28 @@ class ShyniBackend:
         return None
 
     @staticmethod
+    def _display_kind(db_item, fallback_kind):
+        """목록 표시용 종류 — 라이브러리 종류로 영화/쇼/도서/앨범을 가린다.
+        가수는 그대로 둔다. 종류를 알 수 없으면 받은 값을 그대로 쓴다."""
+        if fallback_kind == 'artist':
+            return 'artist'
+        try:
+            section = ShyniBackend._section_of(db_item)
+            if not section:
+                return fallback_kind
+            from . import db_support
+            lib_type, _label = db_support.library_main_label(section)
+            return {'music': 'album', 'movie': 'movie',
+                    'tv': 'show', 'show': 'show',
+                    'book': 'book'}.get(lib_type, fallback_kind)
+        except Exception:
+            return fallback_kind
+
+    @staticmethod
     def _apply_album_info(db_item, metadata_id):
-        """앨범 정보를 읽어 meta_info에 넣어 둔다 (목록 표시용)."""
+        """앨범 정보를 읽어 meta_info에 넣어 둔다 (목록 표시용).
+        종류 표시는 라이브러리 종류를 따른다 — 영화는 영화, 쇼는 쇼,
+        도서는 도서, 음악만 앨범이다. 가수(유형 8)는 그대로 가수이다."""
         try:
             if not metadata_id:
                 return
@@ -341,7 +361,8 @@ class ShyniBackend:
             if not info or not info.get('title'):
                 return
             meta = [dict(m) for m in (db_item.meta_info or [{'name': '', 'summary': ''}])]
-            meta[0]['info_kind'] = info.get('kind') or 'album'
+            meta[0]['info_kind'] = ShyniBackend._display_kind(
+                db_item, info.get('kind') or 'album')
             meta[0]['album_title'] = info['title']
             meta[0]['album_year'] = info.get('year')
             if info.get('summary'):

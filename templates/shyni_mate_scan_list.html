@@ -331,6 +331,12 @@ function make_list(data) {
           if (mi.album_count != null) infoHtml += '<div style="color:#888; font-size:12.5px">앨범 ' + Number(mi.album_count).toLocaleString('en-US') + ' · 트랙 ' + Number(mi.track_count).toLocaleString('en-US') + '</div>';
         } else if (mi.info_kind == 'episode') {
           infoHtml += '<div>에피소드 : ' + mi.album_title + '</div>';
+        } else if (mi.info_kind == 'movie') {
+          infoHtml += '<div>영화 : ' + mi.album_title + (mi.album_year ? ' (' + mi.album_year + ')' : '') + '</div>';
+        } else if (mi.info_kind == 'show') {
+          infoHtml += '<div>쇼 : ' + mi.album_title + (mi.album_year ? ' (' + mi.album_year + ')' : '') + '</div>';
+        } else if (mi.info_kind == 'book') {
+          infoHtml += '<div>도서 : ' + mi.album_title + (mi.album_year ? ' (' + mi.album_year + ')' : '') + '</div>';
         } else {
           infoHtml += '<div>앨범 : ' + mi.album_title + (mi.album_year ? ' (' + mi.album_year + ')' : '') + '</div>';
         }
