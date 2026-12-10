@@ -544,36 +544,54 @@ def get_currents():
 
 
 def _save_currents(curs):
+    """진행 상태 목록 전체를 저장한다 — 원자 경로를 먼저 쓰고,
+    못 쓰면 기존 방식(ModelSetting.set)으로 떨어진다."""
+    if _update_currents_atomic(lambda _c: list(curs)):
+        return
     P.ModelSetting.set(CURRENT_KEY, json.dumps(curs, ensure_ascii=False))
 
 
-def _upsert_current(cur):
-    """진행 상태 한 건을 넣거나 고친다 — claim_id가 같은 항목이 있으면
-    그 자리에서 합치고(새 값이 이긴다), 없으면 뒤에 붙인다.
-    합치는 방식이라 차지할 때 넣어 둔 claimed_at 같은 값은
-    섹션이 바뀌어도 유지된다."""
-    curs = get_currents()
+def _apply_upsert(curs, cur):
+    """진행 상태 목록에 한 건을 합친 새 목록을 돌려준다 (순수 함수).
+    claim_id가 같은 항목이 있으면 그 자리에서 합치고, 없으면 뒤에
+    붙인다. 들어오는 값 중 None은 건너뛴다 — 있는 값(job_row_id 등)이
+    None으로 지워지지 않게 한다 (0.9.18: 묵은 표시의 job_row_id가
+    null이던 원인 중 하나). 합치는 방식이라 차지할 때 넣어 둔
+    claimed_at 같은 값은 섹션이 바뀌어도 유지된다."""
     claim_id = (cur or {}).get('claim_id')
     for i, c in enumerate(curs):
         if claim_id is not None and c.get('claim_id') == claim_id:
             merged = dict(c)
-            merged.update(cur)
+            for k, v in (cur or {}).items():
+                if v is not None:
+                    merged[k] = v
             curs[i] = merged
-            _save_currents(curs)
-            return
-    curs.append(cur)
-    _save_currents(curs)
+            return curs
+    curs.append(dict(cur or {}))
+    return curs
+
+
+def _upsert_current(cur):
+    """진행 상태 한 건을 넣거나 고친다 — claim_id가 같은 항목이 있으면
+    그 자리에서 합치고(새 값이 이긴다), 없으면 뒤에 붙인다."""
+    if _update_currents_atomic(lambda curs: _apply_upsert(curs, cur)):
+        return
+    _save_currents(_apply_upsert(get_currents(), cur))
 
 
 def _remove_current(claim_id):
     """claim_id가 같은 진행 상태를 지운다. 없으면 그대로 둔다."""
     if claim_id is None:
         return
-    curs = [c for c in get_currents() if c.get('claim_id') != claim_id]
-    _save_currents(curs)
+    if _update_currents_atomic(
+            lambda curs: [c for c in curs if c.get('claim_id') != claim_id]):
+        return
+    _save_currents([c for c in get_currents() if c.get('claim_id') != claim_id])
 
 
 def _clear_currents():
+    if _update_currents_atomic(lambda _c: ''):
+        return
     P.ModelSetting.set(CURRENT_KEY, '')
 
 
@@ -581,6 +599,16 @@ def update_current_job_idx(claim_id, new_idx):
     """진행 상태의 작업 번호를 바꾼다 — 작업 관리에서 순서를 바꿔
     저장했을 때 진행 중인 작업의 위치를 새 목록에 맞게 고친다.
     claim_id로 그 작업의 진행 상태만 고친다."""
+    def _apply(curs):
+        for cur in curs:
+            if cur.get('claim_id') == claim_id:
+                if cur.get('job_idx') == new_idx:
+                    return None
+                cur['job_idx'] = new_idx
+                return curs
+        return None
+    if _update_currents_atomic(_apply):
+        return
     curs = get_currents()
     for cur in curs:
         if cur.get('claim_id') == claim_id:
@@ -589,6 +617,109 @@ def update_current_job_idx(claim_id, new_idx):
             cur['job_idx'] = new_idx
             _save_currents(curs)
             return
+
+
+# ---------- 진행 상태 원자 쓰기 (0.9.18) ----------
+# 배경 (2026-12-10 Vontar 실측): '방송 | 외국'이 01:05 시작해 01:28에
+# 끝났는데 진행 표시가 남아 22:05 회차가 건너뛰어졌다. 원인은 쓰기
+# 경합이다 — 진행 상태는 설정 한 줄의 JSON 목록이라, 갱신할 때마다
+# 목록 전체를 읽고 메모리에서 고쳐 통째로 다시 쓰는데, 두 Celery
+# 워커가 동시에 하면 한쪽의 지움이 다른 쪽의 갱신 쓰기에 덮인다.
+# 아래는 그 경합을 막는 원자 경로다. 기존 함수 시그니처는 그대로 두고,
+# 원자 경로를 못 쓰면 기존 방식(ModelSetting.set)으로 떨어진다.
+_CURRENTS_LOCK = threading.Lock()
+
+
+def _mate_db_path():
+    """mate DB(sqlite) 파일 경로 — F.app 설정의 바인드에서 읽는다.
+    못 읽으면 None. (extensions._migration과 같은 경로)"""
+    try:
+        uri = F.app.config['SQLALCHEMY_BINDS'][P.package_name]
+        path = (uri or '').replace('sqlite:///', '').split('?')[0]
+        return path or None
+    except Exception:
+        return None
+
+
+def _update_currents_atomic(mutator):
+    """진행 상태 목록을 원자적으로 바꾼다.
+
+    읽기+쓰기를 전용 sqlite3 연결의 BEGIN IMMEDIATE 트랜잭션 하나로
+    묶어, 두 워커가 동시에 목록을 읽고 쓰는 경합을 막는다.
+    mutator(목록) -> 새 목록, 저장할 원문 문자열(''이면 비움),
+    또는 None(쓰지 않음). 성공하면 True, 경로를 못 쓰면 False를
+    돌려주고 부르는 쪽이 기존 방식으로 떨어진다.
+    SQLITE_BUSY면 0.1초 대기 후 최대 5회 재시도한다. DB는 WAL 모드라
+    이 짧은 쓰기가 읽기를 막지 않는다.
+    SQLAlchemy 세션은 이 연결을 안 쓰니, 쓴 뒤에는 세션의 낡은
+    복사본을 버리도록 expire_all()을 불러 다음 읽기가 DB에서 새로
+    읽게 한다. 실패해도 진행 상태 쓰기 자체를 막지 않는다."""
+    import sqlite3
+    path = _mate_db_path()
+    try:
+        table = P.ModelSetting.__tablename__
+    except Exception:
+        table = None
+    if not path or not table:
+        return False
+    with _CURRENTS_LOCK:
+        for _attempt in range(6):
+            conn = None
+            try:
+                conn = sqlite3.connect(path, timeout=5.0)
+                conn.isolation_level = None
+                conn.execute('PRAGMA busy_timeout=5000')
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    row = conn.execute(
+                        'SELECT value FROM "%s" WHERE key=?' % table,
+                        (CURRENT_KEY,)).fetchone()
+                    raw = row[0] if row else None
+                    curs = _parse_currents(
+                        raw.strip() if isinstance(raw, str) else raw)
+                    new = mutator(list(curs))
+                    if new is not None:
+                        value = (new if isinstance(new, str)
+                                 else json.dumps(new, ensure_ascii=False))
+                        if row is not None:
+                            conn.execute(
+                                'UPDATE "%s" SET value=? WHERE key=?' % table,
+                                (value, CURRENT_KEY))
+                        else:
+                            conn.execute(
+                                'INSERT INTO "%s" (key, value) VALUES (?, ?)'
+                                % table, (CURRENT_KEY, value))
+                    conn.execute('COMMIT')
+                except Exception:
+                    try:
+                        conn.execute('ROLLBACK')
+                    except Exception:
+                        pass
+                    raise
+            except sqlite3.OperationalError as e:
+                if 'locked' in str(e).lower() or 'busy' in str(e).lower():
+                    time.sleep(0.1)
+                    continue
+                logger.warning(f'[주기적 스캔] 진행 상태 원자 쓰기 실패: {e}')
+                return False
+            except Exception as e:
+                logger.warning(f'[주기적 스캔] 진행 상태 원자 쓰기 실패: {e}')
+                return False
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            try:
+                import flask
+                if flask.has_app_context():
+                    F.db.session.expire_all()
+            except Exception:
+                pass
+            return True
+        logger.warning('[주기적 스캔] 진행 상태 원자 쓰기 재시도 소진')
+        return False
 
 
 # ---------- 대기 항목 (Celery 대기열에 쌓인 실행) ----------
@@ -937,6 +1068,53 @@ def _fmt_wait(sec):
     h, m = divmod(sec, 3600)
     m //= 60
     return f'{h}시간 {m}분' if m else f'{h}시간'
+
+
+def _remove_stale_current_for_job(job_name):
+    """같은 이름의 작업이 끝난 이력이 있는데 진행 표시만 남아 있으면
+    묵은 표시로 보고 지운다 — _run의 건너뜀 판정 전에 불러 자기 치유한다
+    (0.9.18: 2026-12-10 방송 | 외국이 01:28에 끝났는데 표시가 남아
+    22:05 회차를 건너뛴 사례). 같은 job_name의 최근 이력 행을 보고,
+    행이 done/failed/cancelled이고 행의 start_time이 표시의
+    section_started_at(또는 job_started_at)과 초 단위까지 같을 때만
+    묵은 표시로 본다. 행이 running/waiting이거나 행이 없으면 건드리지
+    않는다. 지운 claim_id 목록을 돌려준다."""
+    removed = []
+    try:
+        curs = get_currents()
+    except Exception:
+        return removed
+    for cur in list(curs):
+        if (cur.get('job_name') or '') != (job_name or ''):
+            continue
+        if cur.get('stage') == 'waiting' and cur.get('resume_item_id') is not None:
+            continue
+        try:
+            rows = (F.db.session.query(ModelPeriodicItem)
+                    .filter(ModelPeriodicItem.job_name == job_name)
+                    .order_by(ModelPeriodicItem.id.desc()).limit(5).all())
+        except Exception as e:
+            logger.warning(f'[주기적 스캔] 묵은 표시 확인 실패 ({job_name}): {e}')
+            return removed
+        starts = {str(cur.get('section_started_at') or '')[:19],
+                  str(cur.get('job_started_at') or '')[:19]} - {''}
+        stale = False
+        for row in rows or []:
+            if (row.status or '') not in ('done', 'failed', 'cancelled'):
+                continue
+            start = row.start_time
+            row_start = (start.strftime('%Y-%m-%d %H:%M:%S')
+                         if hasattr(start, 'strftime') else str(start or '')[:19])
+            if row_start and row_start in starts:
+                stale = True
+                break
+        if stale:
+            claim_id = cur.get('claim_id')
+            _remove_current(claim_id)
+            removed.append(claim_id)
+            logger.info(f'[주기적 스캔] 묵은 진행 표시 정리: {job_name} '
+                        f'(claim {claim_id}) — 이력은 끝났는데 표시만 남아 있었다.')
+    return removed
 
 
 def _same_job_busy(name):
@@ -1682,8 +1860,11 @@ class TaskPeriodic:
             return
         # 같은 작업이 이미 돌거나 기다리고 있으면 중복으로 세지 않는다.
         if _same_job_busy(job_name):
-            logger.info(f'주기적 스캔: {job_name} — 이미 실행 중이거나 대기 중이라 건너뜁니다.')
-            return
+            # 묵은 표시가 막고 있으면 지우고 다시 본다 (0.9.18 자기 치유).
+            _remove_stale_current_for_job(job_name)
+            if _same_job_busy(job_name):
+                logger.info(f'주기적 스캔: {job_name} — 이미 실행 중이거나 대기 중이라 건너뜁니다.')
+                return
         sections, err = ModuleStatus._sections()
         if err:
             logger.error(f'주기적 스캔: 섹션 조회 실패 — {err}')

@@ -6,7 +6,8 @@ from .mod_status import ModuleStatus
 from .setup import *
 from .task_periodic import (DASHBOARD_JOB_IDX, LIBRARY_BUSY_MESSAGE,
                             TaskPeriodic,
-                            _cancel_requested, _clear_resume_current,
+                            _cancel_requested, _clear_currents,
+                            _clear_resume_current,
                             _record_start_error, _same_job_busy,
                             _same_library_busy, add_pending_entry,
                             annotate_total_labels, cancel_pending_entry,
@@ -219,7 +220,7 @@ class ModulePeriodic(PluginModuleBase):
             logger.error(f'[Periodic] 재시작 복구 확인 실패: {e}')
         if not resumed:
             ModelPeriodicItem.set_terminated()
-            P.ModelSetting.set('periodic_current', '')
+            _clear_currents()
         # 낡은 상태 슬롯 정리 — 재시작으로 끊긴 실행이 남긴 '실행 중'
         # 표시(job 없는 스캔 등)는 이력 복구가 안 건드려 그대로 남는다.
         # (2026-12-01 NAS 실측) 대시보드를 열면 현황 읽기 때 정리되지만,
