@@ -88,6 +88,26 @@ class ModuleBase(PluginModuleBase):
             # 목록·주기적 스캔·휴지통 스캔을 멈추고 항목을 그대로 둔다.
             # 꺼져 있으면 마운트 상태를 확인하지 않고 스캔한다. 기본값 켬.
             f'{self.name}_mount_hold_use' : 'True',
+            # 샤이니 API 현황·재시작 (0.9.19) — 설정 > 설정의 '샤이니 API' 탭.
+            # 자동 재시작 기본값은 끔이다 (새로 설치한 서버에서 뜻하지 않게
+            # API를 다시 시작하지 않게). 켜는 것은 각 서버에서 저장할 때 정한다.
+            # 컨테이너 이름 기본값은 없다 — 비워 두면 다시 시작하지 않는다.
+            f'{self.name}_shyni_api_auto_restart_use' : 'False',
+            f'{self.name}_shyni_api_auto_a_fail_count' : '5',
+            f'{self.name}_shyni_api_auto_b_stall_hours' : '4',
+            f'{self.name}_shyni_api_auto_d_timeout_per_hour' : '3',
+            f'{self.name}_shyni_api_auto_cooldown_min' : '60',
+            f'{self.name}_shyni_api_auto_daily_max' : '2',
+            f'{self.name}_shyni_api_container' : '',
+            f'{self.name}_shyni_api_docker_sock' : '/var/run/docker.sock',
+            # 화면에 안 보이는 상태 키 — 현황·재시작 결과를 저장한다.
+            f'{self.name}_shyni_api_last_restart_time' : '',
+            f'{self.name}_shyni_api_last_restart_result' : '',
+            f'{self.name}_shyni_api_last_restart_mode' : '',
+            f'{self.name}_shyni_api_health_fail_count' : '0',
+            f'{self.name}_shyni_api_health_last_ok' : '',
+            f'{self.name}_shyni_api_auto_count_day' : '',
+            f'{self.name}_shyni_api_auto_count' : '0',
         }
         # 매뉴얼 페이지: /shyni_mate/manual_toc — 소개 매뉴얼을 FF 안에서
         # 템플릿으로 보여준다. 정적 라우트라 기본 라우트 /<sub>보다 우선 매칭된다.
@@ -271,6 +291,28 @@ class ModuleBase(PluginModuleBase):
                 ret['title'] = 'shyni 관리자 로그인 테스트'
                 ret['modal'] = (msg + '<br>설정을 저장하면 이 계정으로 '
                                 '세션 토큰을 받아 관리자 API를 씁니다.')
+            else:
+                ret = {'ret': 'warning', 'msg': msg}
+        if command == 'shyni_api_status':
+            # 현황 새로고침 — 수동 조회는 연속 실패 횟수에 셈하지 않는다.
+            # 팝업을 띄우지 않고 현황 값만 돌려준다 (설정 화면이 그 자리에서
+            # 채운다). 실패해도 ret은 success로 두고 화면에 '확인 불가'를
+            # 보여 준다.
+            from . import shyni_api
+            return jsonify({'ret': 'success',
+                            'status': shyni_api.get_status_snapshot()})
+        if command == 'shyni_api_restart':
+            # 수동 재시작 — 확인 대화상자는 화면에서 먼저 띄운다.
+            # 재시작은 배경 스레드로 시작하고, 결과는 마지막 재시작
+            # 상태 키와 현황에서 확인한다.
+            from . import shyni_api
+            accepted, msg = shyni_api.request_restart('manual', '수동 재시작')
+            if accepted:
+                ret['title'] = '샤이니 API 재시작'
+                ret['modal'] = (msg + '<br>재시작하는 동안 약 2분간 shyni '
+                                '응답이 멈춥니다. 진행 중인 재생·스캔 요청은 '
+                                '끊길 수 있습니다.<br>결과는 현황 새로고침과 '
+                                '마지막 재시작에서 확인해 주세요.')
             else:
                 ret = {'ret': 'warning', 'msg': msg}
         if command == 'db_test':

@@ -375,6 +375,14 @@ class Task:
         # 샤이니 job 상태 확정 — 주기당 1회 폴링
         Task._set_stage('scan_cycle_stage', 'poll_running')
         ShyniBackend.poll_running()
+        # shyni API 자동 재시작 검사 (0.9.19) — 방아쇠·가드·발동을
+        # 한 번에 본다. 여기서 예외가 나도 확인 주기는 계속 간다.
+        Task._set_stage('scan_cycle_stage', 'api_auto_restart')
+        try:
+            from . import shyni_api
+            shyni_api.check_auto_restart()
+        except Exception as e:
+            logger.error(f'[Scan] API 자동 재시작 검사 실패: {e}')
         # 완료됐는데 앨범 정보가 없는 기존 항목의 메타 정보 갱신 (주기당 소수만)
         Task._set_stage('scan_cycle_stage', 'backfill')
         ShyniBackend.backfill_meta_notes()
